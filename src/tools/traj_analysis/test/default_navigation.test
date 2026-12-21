@@ -1,0 +1,7 @@
+<launch>
+  <include file="$(find plan_manage)/launch/dynamic_research.launch">
+    <arg name="headless" value="true"/>
+  </include>
+  <test test-name="default_navigation" pkg="traj_analysis"
+        type="test_default_navigation.py" time-limit="125"/>
+</launch>

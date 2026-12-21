@@ -1,0 +1,468 @@
+#include <gtest/gtest.h>
+#include <plan_manage/kino_replan_fsm.h>
+#include <ros/callback_queue.h>
+
+namespace {
+using Eigen::Vector3d;
+using fast_planner::KinoReplanFSM;
+using fast_planner::KinodynamicAstar2D;
+using fast_planner::NonUniformBspline;
+using Path = std::vector<Vector3d>;
+
+TEST(LegacySampling, ShortShotAndTriangularBraking) {
+  KinodynamicAstar2D planner;
+  planner.allocate_num_ = 0;
+  planner.start_vel_.setZero();
+  planner.max_vel_ = 2.;
+  planner.max_acc_ = 1.;
+  planner.ground_height_ = planner.expand_len_ = 0.;
+  planner.is_shot_succ_ = true;
+  for (const double length : {.001, .25}) {
+    planner.path_ = {{0., 0., 0.}, {0., length, 0.}, 1., 0};
+    planner.shot_len_ = length;
+    double step = .1;
+    const auto path = planner.getKinoTraj(step);
+    ASSERT_GE(path.size(), 2u);
+    EXPECT_TRUE(std::isfinite(step));
+    EXPECT_NEAR(path.back().x(), length, 1e-10);
+    EXPECT_EQ(planner.case_id_, 2);
+    EXPECT_NEAR(planner.calScaleFactor(planner.total_t_, 0., 1.), 1., 1e-12);
+    EXPECT_EQ(0., planner.calScaleFactor(-.01, 0., 1.));
+  }
+}
+
+TEST(LegacySampling, SampleCanCrossSeveralPrimitives) {
+  KinodynamicAstar2D planner;
+  planner.allocate_num_ = 0;
+  planner.start_vel_ = Vector3d::UnitX();
+  planner.max_vel_ = planner.max_acc_ = planner.wheel_base_ = 1.;
+  planner.expand_time_ = .1;
+  planner.ground_height_ = planner.shot_len_ = 0.;
+  planner.expand_len_ = 2.;
+  fast_planner::PathNode nodes[21];
+  for (int i = 0; i <= 20; ++i) {
+    nodes[i].state.setZero();
+    nodes[i].state.x() = .1 * i;
+    planner.path_nodes_.push_back(&nodes[i]);
+    if (!i) continue;
+    nodes[i].input = Vector3d::UnitX();
+    nodes[i].duration = .1;
+    nodes[i].parent = &nodes[i-1];
+    nodes[i].mid_states_ = {nodes[i-1].state, nodes[i].state};
+    nodes[i].mid_states_num_ = 2;
+  }
+  double step = .5;
+  const auto path = planner.getKinoTraj(step);
+  ASSERT_GE(path.size(), 3u);
+  EXPECT_NEAR(path[1].x(), .5, 1e-10);
+  EXPECT_NEAR(path[2].x(), 1., 1e-10);
+  EXPECT_NEAR(path.back().x(), 2., 1e-10);
+}
+
+// roscpp serializes value publications on its polling thread. Keep input and
+// monitor queues separate so checking the notification never re-enters the FSM.
+void drain(ros::CallbackQueue& queue) {
+  const auto deadline = ros::WallTime::now() + ros::WallDuration(1.0);
+  while (ros::WallTime::now() < deadline) {
+    if (queue.callOne(ros::WallDuration(0.03)) == ros::CallbackQueue::Empty) return;
+  }
+  FAIL() << "ROS callback queue did not become idle";
+}
+
+struct Attempt {
+  bool initial;
+  int used_nodes;
+  int notifications;
+  Vector3d position, velocity, acceleration;
+  double yaw;
+  Path guide;
+  int result;
+};
+
+// Both linker probes delegate to the original implementation. At search
+// entry, drain just the subscriber queue to distinguish an early replan
+// notification from one emitted after a failed or completed search.
+struct Observations {
+  ros::CallbackQueue outputs;
+  int replans = 0;
+  std::vector<Attempt> searches;
+  std::vector<nav_msgs::Path> guides;
+  std::vector<plan_manage::Bspline> trajectories;
+  std::vector<Eigen::VectorXd> retimed_knots;
+  bool initially_feasible = true;
+};
+Observations* observed;
+
+extern "C" int realSearch(KinodynamicAstar2D*, Vector3d, Vector3d, Vector3d, double,
+                          Vector3d, Vector3d, double, bool, bool, double, bool)
+    asm("__real_" LEGACY_SEARCH);
+extern "C" decltype(realSearch) traceSearch asm("__wrap_" LEGACY_SEARCH);
+int traceSearch(KinodynamicAstar2D* planner, Vector3d pos, Vector3d vel, Vector3d acc,
+                double yaw, Vector3d goal, Vector3d goal_vel, double goal_yaw,
+                bool initial, bool dynamic, double stamp, bool generate) {
+  drain(observed->outputs);
+  Attempt attempt{initial, planner->use_node_num_, observed->replans, pos, vel,
+                  acc, yaw, planner->topo_path_, 0};
+  attempt.result = realSearch(planner, pos, vel, acc, yaw, goal, goal_vel,
+                              goal_yaw, initial, dynamic, stamp, generate);
+  observed->searches.push_back(attempt);
+  return attempt.result;
+}
+
+extern "C" bool realRetime(NonUniformBspline*, bool) asm("__real_" LEGACY_RETIME);
+extern "C" decltype(realRetime) traceRetime asm("__wrap_" LEGACY_RETIME);
+bool traceRetime(NonUniformBspline* spline, bool show) {
+  if (observed->retimed_knots.empty())
+    observed->initially_feasible = spline->checkFeasibility(false);
+  const bool feasible = realRetime(spline, show);
+  observed->retimed_knots.push_back(spline->getKnot());
+  return feasible;
+}
+
+class Legacy : public testing::Test {
+ protected:
+  Observations events;
+  ros::CallbackQueue inputs;
+  ros::NodeHandle nh{"~"};
+  ros::Publisher odom, waypoint;
+  ros::Subscriber guide_sub, spline_sub, replan_sub;
+  KinoReplanFSM fsm;
+
+  virtual bool useSpline() const { return true; }
+  auto& manager() { return *fsm.planner_manager_; }
+  auto& map() { return *manager().edt_environment_->sdf_map_; }
+  auto& topo() { return *manager().topo_prm_; }
+  void SetUp() override {
+    observed = &events;
+    nh.setCallbackQueue(&inputs);
+    nh.setParam("fsm/B_Spline_LocalPlanner", useSpline());
+    nh.setParam("search_2D/B_Spline_LocalPlanner", useSpline());
+    fsm.init(nh);
+    manager().local_data_.duration_ = 0.0;
+    // Use one deterministic timer tick per step. The original subscribers,
+    // planner modules and publishers remain connected on the rostest master.
+    fsm.exec_timer_.stop();
+    fsm.safety_timer_.stop();
+    fsm.odom_record_timer_.stop();
+    fsm.topo_update_timer_.stop();
+    map().vis_timer_.stop();
+    map().occ_timer_.stop();
+    map().voronoi_layer_->voronoi_update_timer_.stop();
+    auto& occupancy = map().md_.occupancy_buffer_inflate_2D_;
+    std::fill(occupancy.begin(), occupancy.end(), 0);
+    const auto& size = map().mp_.map_voxel_num_;
+    map().voronoi_layer_->update_by_occupancy_map(occupancy, size.x(), size.y());
+    fillDistance(1.0);
+
+    odom = nh.advertise<nav_msgs::Odometry>("/odom_world", 1);
+    waypoint = nh.advertise<nav_msgs::Path>("/waypoint_generator/waypoints", 1);
+    ros::NodeHandle monitor;
+    monitor.setCallbackQueue(&events.outputs);
+    guide_sub = monitor.subscribe<nav_msgs::Path>("/TopoPlan/guide_path", 10,
+        [this](const nav_msgs::PathConstPtr& msg) { events.guides.push_back(*msg); });
+    replan_sub = monitor.subscribe<std_msgs::Empty>("/planning/replan", 10,
+        [this](const std_msgs::EmptyConstPtr&) { ++events.replans; });
+    spline_sub = monitor.subscribe<plan_manage::Bspline>("/planning/bspline", 10,
+        [this](const plan_manage::BsplineConstPtr& msg) { events.trajectories.push_back(*msg); });
+    ASSERT_TRUE(odom.getNumSubscribers() && waypoint.getNumSubscribers());
+    ASSERT_TRUE(guide_sub.getNumPublishers() && replan_sub.getNumPublishers()
+                && spline_sub.getNumPublishers());
+  }
+
+  void fillDistance(double d) {
+    auto& grid = map().md_.distance_buffer_all_2D_;
+    std::fill(grid.begin(), grid.end(), d);
+  }
+
+  void setDistance(double x, double y, double d) {
+    Eigen::Vector2i cell;
+    map().posToIndex2D(Eigen::Vector2d(x, y), cell);
+    map().md_.distance_buffer_all_2D_.at(map().toAddress2D(cell)) = d;
+  }
+
+  void sendOdometry(double x, double y, double vx, double vy, double yaw) {
+    nav_msgs::Odometry msg;
+    msg.pose.pose.position.x = x;
+    msg.pose.pose.position.y = y;
+    msg.pose.pose.orientation = tf::createQuaternionMsgFromYaw(yaw);
+    msg.twist.twist.linear.x = vx;
+    msg.twist.twist.linear.y = vy;
+    odom.publish(msg);
+    drain(inputs);
+  }
+
+  void runTimer(ros::Timer& timer) {
+    timer.start();
+    const auto result = inputs.callOne(ros::WallDuration(1.0));
+    timer.stop();
+    ASSERT_EQ(ros::CallbackQueue::Called, result);
+    drain(events.outputs);
+  }
+
+  void tick() { runTimer(fsm.exec_timer_); }
+
+  void sendGoal() {
+    nav_msgs::Path goal;
+    goal.poses.resize(1);
+    goal.poses[0].pose.position.x = 5.05;
+    goal.poses[0].pose.position.y = 0.05;
+    goal.poses[0].pose.orientation.w = 1;
+    waypoint.publish(goal);
+    drain(inputs);
+  }
+
+  void enterGeneration() {
+    sendOdometry(0.05, 0.05, 0.6, 0, 0);
+    sendGoal();
+    tick();
+    tick();
+    ASSERT_EQ(KinoReplanFSM::GEN_NEW_TRAJ, fsm.exec_state_);
+  }
+
+  // Uniform cubic with x(t) = 0.05 + t + j*(t^3 + t)/6 and x''(t) = j*t.
+  void executing(double jerk = 0) {
+    Eigen::MatrixXd points(11, 3);
+    for (int i = 0; i < points.rows(); ++i) {
+      double t = i - 1;
+      points.row(i) << 0.05 + t + jerk * t * t * t / 6, 0.05, 0.0;
+    }
+    auto& info = manager().local_data_;
+    info.position_traj_.setUniformBspline(points, 3, 1.0);
+    info.velocity_traj_ = info.position_traj_.getDerivative();
+    info.acceleration_traj_ = info.velocity_traj_.getDerivative();
+    info.duration_ = 8.0;
+    info.start_time_ = ros::Time::now();
+    info.start_pos_ = info.position_traj_.evaluateDeBoorT(0);
+    fsm.exec_state_ = KinoReplanFSM::EXEC_TRAJ;
+    fsm.last_plan_time_ = 0.0;
+  }
+};
+
+class LegacyCMU : public Legacy {
+  bool useSpline() const override { return false; }
+};
+
+TEST_F(Legacy, legacy_best) {
+  // A small detour starts sideways and costs 0.1 m less in distance.
+  // The forward alternative wins on combined length and initial heading.
+  const Path sideways{{0, 0, 0}, {0, 0.2, 0}, {4, 0, 0}};
+  const Path forward{{0, 0, 0}, {1, 0, 0}, {2.5, 0.7, 0}, {4, 0, 0}};
+  topo().path_container_front_.emplace_back(sideways, topo().pathLength(sideways));
+  topo().path_container_front_.emplace_back(forward, topo().pathLength(forward));
+  Path sparse;
+  const auto dense = topo().findGuidePath(Vector3d::Zero(), sparse);
+  drain(events.outputs);
+  ASSERT_EQ(forward, sparse);
+  ASSERT_GT(dense.size(), sparse.size());
+  EXPECT_EQ(forward.front(), dense.front());
+  EXPECT_EQ(forward.back(), dense.back());
+  for (size_t i = 1; i < dense.size(); ++i)
+    EXPECT_LE((dense[i] - dense[i - 1]).norm(), 0.100001);
+  ASSERT_EQ(1u, events.guides.size());
+  const auto& msg = events.guides.front();
+  EXPECT_EQ("world", msg.header.frame_id);
+  ASSERT_EQ(forward.size(), msg.poses.size());
+  for (size_t i = 0; i < forward.size(); ++i) {
+    EXPECT_DOUBLE_EQ(forward[i].x(), msg.poses[i].pose.position.x);
+    EXPECT_DOUBLE_EQ(forward[i].y(), msg.poses[i].pose.position.y);
+  }
+}
+
+TEST_F(Legacy, legacy_empty) {
+  Path sparse;
+  EXPECT_TRUE(topo().findGuidePath(Vector3d::Zero(), sparse).empty());
+  drain(events.outputs);
+  EXPECT_TRUE(events.guides.empty());
+}
+
+TEST_F(Legacy, legacy_cache) {
+  fillDistance(0.1);  // Stop in search so no successful trajectory can mask reuse.
+  Path history;
+  auto attempt = [&] {
+    return manager().kinodynamicReplan({0, 0, 0}, {0.5, 0, 0}, Vector3d::Zero(),
+        {4, 0, 0}, Vector3d::Zero(), Vector3d::Zero(), Vector3d::Zero(), history);
+  };
+  const Path prior{{0, 0, 0}, {2, 1, 0}, {4, 0, 0}};
+  manager().plan_data_.topo_guide_path_ = prior;
+  ASSERT_FALSE(attempt());
+  events.searches.clear();
+  // The search object may retain an earlier guide on reset. Clear it to
+  // verify that this call forwards the manager's cached guide again.
+  manager().kino_path_finder_->setGuidePath({});
+  manager().plan_data_.topo_guide_path_.clear();
+  ASSERT_FALSE(attempt());
+  ASSERT_FALSE(events.searches.empty());
+  EXPECT_EQ(prior, events.searches.front().guide);
+  drain(events.outputs);
+  EXPECT_TRUE(events.guides.empty());
+}
+
+TEST_F(LegacyCMU, legacy_cmu) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  tick();
+  ASSERT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  ASSERT_EQ(1u, events.guides.size());
+  EXPECT_FALSE(events.guides.front().poses.empty());
+  EXPECT_TRUE(events.searches.empty());
+  EXPECT_TRUE(events.trajectories.empty());
+  tick();
+  EXPECT_EQ(KinoReplanFSM::REPLAN_TRAJ, fsm.exec_state_);
+  EXPECT_TRUE(events.trajectories.empty());
+}
+
+TEST_F(Legacy, legacy_tgh) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  executing(0.37);
+  const auto start = ros::Time::now() - ros::Duration(1.0);
+  manager().local_data_.start_time_ = start;
+  sendOdometry(0.55, 0.15, 0.45, -0.08, -0.17);
+  // A new waypoint during execution requests replanning through the real subscriber.
+  sendGoal();
+  ASSERT_EQ(KinoReplanFSM::REPLAN_TRAJ, fsm.exec_state_);
+  ASSERT_EQ(0, events.replans);
+  const double t_before = (ros::Time::now() - start).toSec();
+  tick();
+  ASSERT_FALSE(events.searches.empty());
+  const auto& first = events.searches.front();
+  EXPECT_EQ(1, first.notifications);
+  EXPECT_EQ(1, events.replans);
+  EXPECT_TRUE(first.position.isApprox(Vector3d(0.55, 0.15, 0)));
+  EXPECT_TRUE(first.velocity.isApprox(Vector3d(0.45, -0.08, 0)));
+  const double t_after = (manager().local_data_.start_time_ - start).toSec();
+  EXPECT_GE(first.acceleration.x(), 0.37 * t_before - 1e-9);
+  EXPECT_LE(first.acceleration.x(), 0.37 * t_after + 1e-9);
+  EXPECT_NEAR(0, first.acceleration.y(), 1e-9);
+  EXPECT_NEAR(-0.17, first.yaw, 1e-12);
+  ASSERT_EQ(1u, events.guides.size());
+  ASSERT_EQ(1u, events.trajectories.size());
+  EXPECT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  const auto& msg = events.trajectories.front();
+  ASSERT_EQ(3, msg.order);
+  ASSERT_GT(msg.knots.size(), 7u);
+  const double duration = msg.knots[msg.knots.size() - 4] - msg.knots[3];
+  EXPECT_GT(duration, 0);
+  ASSERT_GT(msg.yaw_pts.size(), 3u);
+  EXPECT_NEAR(duration, msg.yaw_dt * (msg.yaw_pts.size() - 3), 1e-8);
+}
+
+TEST_F(Legacy, legacy_clearance) {
+  auto& search = *manager().kino_path_finder_;
+  auto run = [&](bool initial) {
+    search.reset();
+    return search.search({0.05, 0.05, 0}, {0.6, 0, 0}, Vector3d::Zero(), 0,
+                         {0.85, 0.05, 0}, Vector3d::Zero(), 0, initial);
+  };
+  // Inside the near-goal cell, a rejected shot has no fallback motion.
+  // Initial search must first extend straight for 0.2 s before shooting.
+  for (bool initial : {true, false}) {
+    SCOPED_TRACE(initial);
+    setDistance(0.15, 0.05, 0.1);
+    EXPECT_EQ(KinodynamicAstar2D::NO_PATH, run(initial));
+    setDistance(0.15, 0.05, 0.2);
+    EXPECT_EQ(KinodynamicAstar2D::REACH_END, run(initial));
+  }
+}
+
+TEST_F(Legacy, legacy_retry) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  fillDistance(0.1);
+  const Vector3d goal = fsm.end_pt_;
+  tick();
+  ASSERT_EQ(2u, events.searches.size());
+  EXPECT_TRUE(events.searches.front().initial);
+  EXPECT_FALSE(events.searches.back().initial);
+  for (const auto& search : events.searches) {
+    EXPECT_EQ(0, search.used_nodes);
+    EXPECT_EQ(KinodynamicAstar2D::NO_PATH, search.result);
+  }
+  EXPECT_TRUE(events.trajectories.empty());
+  EXPECT_TRUE(fsm.have_target_);
+  EXPECT_EQ(goal, fsm.end_pt_);
+  EXPECT_EQ(KinoReplanFSM::GEN_NEW_TRAJ, fsm.exec_state_);
+}
+
+TEST_F(Legacy, legacy_goal) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  executing();
+  fillDistance(0.35);
+  setDistance(5.05, 0.05, 0.2);
+  setDistance(5.55, 0.05, 0.4);
+  setDistance(7.05, 0.05, 0.5);
+  runTimer(fsm.safety_timer_);
+  EXPECT_EQ(KinoReplanFSM::REPLAN_TRAJ, fsm.exec_state_);
+  EXPECT_NEAR(7.05, fsm.end_pt_.x(), 1e-8);
+  EXPECT_NEAR(0.05, fsm.end_pt_.y(), 1e-8);
+  EXPECT_TRUE(fsm.have_target_);
+}
+
+TEST_F(Legacy, legacy_ahead) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  executing();
+  double distance = -1;
+  setDistance(6.55, 0.05, 0.1);
+  setDistance(3.05, 0.05, 0.15);
+  EXPECT_TRUE(manager().checkTrajCollision(distance));
+  runTimer(fsm.safety_timer_);
+  EXPECT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  setDistance(3.05, 0.05, 0.1);
+  auto elapsed = [&] { return (ros::Time::now() - manager().local_data_.start_time_).toSec(); };
+  const double t_before = elapsed();
+  EXPECT_FALSE(manager().checkTrajCollision(distance));
+  // Previous radius is a multiple of 0.02, one sample before entering x >= 3.
+  EXPECT_NEAR(std::round(distance / 0.02), distance / 0.02, 1e-6);
+  EXPECT_LT(0.05 + t_before + distance, 3.0 + 1e-8);
+  EXPECT_GE(0.05 + elapsed() + distance + 0.02, 3.0 - 1e-8);
+  runTimer(fsm.safety_timer_);
+  EXPECT_EQ(KinoReplanFSM::REPLAN_TRAJ, fsm.exec_state_);
+}
+
+TEST_F(Legacy, legacy_retime) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  // Force persistent infeasibility at the manager's final time check while
+  // leaving the search and the optimizer at their normal acceleration limits.
+  manager().pp_.max_acc_ = 0.001;
+  tick();
+  ASSERT_EQ(1u, events.trajectories.size());
+  EXPECT_FALSE(events.initially_feasible);
+  ASSERT_EQ(3u, events.retimed_knots.size());
+  auto& info = manager().local_data_;
+  const auto& knots = events.retimed_knots.back();
+  ASSERT_TRUE(info.position_traj_.getKnot().isApprox(knots));
+  ASSERT_GT(knots.size(), 7);
+  EXPECT_NEAR(knots[knots.size() - 4] - knots[3], info.duration_, 1e-8);
+  EXPECT_NEAR(info.duration_, info.velocity_traj_.getTimeSum(), 1e-8);
+  EXPECT_NEAR(info.duration_, info.acceleration_traj_.getTimeSum(), 1e-8);
+  // Finite differences at interior times check derivatives independently.
+  const double h = 1e-4;
+  for (double fraction : {0.2, 0.51, 0.8}) {
+    const double t = fraction * info.duration_;
+    auto& p = info.position_traj_;
+    const Vector3d left = p.evaluateDeBoorT(t - h), right = p.evaluateDeBoorT(t + h);
+    const Vector3d velocity = (right - left) / (2 * h);
+    const Vector3d acceleration = (right + left - 2 * p.evaluateDeBoorT(t)) / (h * h);
+    EXPECT_LT((info.velocity_traj_.evaluateDeBoorT(t) - velocity).norm(), 1e-5);
+    EXPECT_LT((info.acceleration_traj_.evaluateDeBoorT(t) - acceleration).norm(), 1e-5);
+  }
+}
+
+TEST_F(Legacy, legacy_yaw) {
+  auto& info = manager().local_data_;
+  Eigen::MatrixXd points = Eigen::MatrixXd::Zero(7, 3);
+  for (int i = 0; i < points.rows(); ++i) points(i, 0) = 0.25 * i;
+  info.position_traj_.setUniformBspline(points, 3, 0.25);
+  info.velocity_traj_ = info.position_traj_.getDerivative();
+  ASSERT_DOUBLE_EQ(1.0, info.position_traj_.getTimeSum());
+  manager().planYaw(Vector3d::Zero());
+  EXPECT_EQ(4 + 3, info.yaw_traj_.getControlPoint().rows());
+  EXPECT_DOUBLE_EQ(0.25, info.yaw_traj_.getInterval());
+  EXPECT_DOUBLE_EQ(1.0, info.yaw_traj_.getTimeSum());
+  EXPECT_TRUE(info.yaw_traj_.getControlPoint().allFinite());
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  ros::init(argc, argv, "test_legacy");
+  testing::InitGoogleTest(&argc, argv);
+  ros::NodeHandle keep_ros_alive;
+  return RUN_ALL_TESTS();
+}

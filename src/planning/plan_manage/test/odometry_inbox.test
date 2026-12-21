@@ -1,0 +1,3 @@
+<launch>
+  <test pkg="plan_manage" type="test_odometry_inbox" test-name="odometry_inbox" time-limit="15"/>
+</launch>

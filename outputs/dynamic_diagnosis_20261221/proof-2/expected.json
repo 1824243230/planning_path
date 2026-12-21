@@ -1,0 +1,12 @@
+{
+  "status": "proven",
+  "model": "forward_bicycle_from_rest",
+  "actor_index": 0,
+  "witness_s": 0.9730000000000003,
+  "initial_offset_s": 0.0,
+  "arc_upper_m": 0.7100467500000005,
+  "curvature_max_inv_m": 1.9999999999999998,
+  "distance_upper_m": 0.5098059665915046,
+  "contact_radius_m": 0.557795,
+  "margin_m": 0.047989033408495474
+}

@@ -1,0 +1,5 @@
+scene,group,adversarial,actors,runs,incomplete_runs,observations,position_limit_m,position_n,position_p95_m,position_exceeded,position_rate,velocity_limit_m_s,velocity_n,velocity_p95_m_s,velocity_exceeded,velocity_rate
+cross,C3_P3,False,1,1,0,40,0.18,40,0.018199911502901196,0,0.0,0.25,40,0.11767555307709227,0,0.0
+fork,C3_P3,False,1,1,0,22,0.18,22,0.02605812554653392,0,0.0,0.25,22,0.21942183475781912,0,0.0
+hold,C3_P3,False,1,1,0,73,0.18,73,0.028360511983845833,0,0.0,0.25,73,0.2152129924798796,0,0.0
+blind,C3_P3,False,1,1,0,41,0.18,41,0.0544084059072295,0,0.0,0.25,41,0.29154435856733146,3,0.07317073170731707

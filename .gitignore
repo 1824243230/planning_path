@@ -1,0 +1,19 @@
+# Catkin and local build products
+/.catkin_ws/
+/.catkin_workspace
+/.catkin_tools/
+/build/
+/devel/
+/install/
+/logs/
+/outputs/*
+# Small, reproducible input samples and timing tables linked from the diagnosis.
+!/outputs/dynamic_diagnosis_20261221/
+compile_commands.json
+__pycache__/
+*.py[cod]
+
+# Local agent and credential settings
+/.agents/
+/.aws/
+/.codex/

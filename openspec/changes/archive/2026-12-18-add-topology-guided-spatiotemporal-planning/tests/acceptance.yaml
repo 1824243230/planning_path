@@ -1,0 +1,326 @@
+# 声明式验收用例，参数采用米、秒和弧度，字段名含单位时优先按字段名。
+# 由实施任务转为同名可执行测试。input 与 expect 分开，禁止将预期结果传入规划器。
+format: 1
+cases:
+  bounds_at_observation:
+    capability: spatiotemporal-corridors
+    scenario: "延迟观测下三种边界可区分"
+    input: "目标初始横坐标为 0，横向速度为 1 m/s，观测后 1 秒通过，位置误差 0.1 m、速度误差 0.2 m/s、加速度上界 0.4 m/s²、速度上界 1.2 m/s，传输延迟 0.2 秒"
+    oracle: {"obs_s":10,"receive_s":10.2,"pass_s":11,"v":1,"ep":0.1,"ev":0.2,"A":0.4,"V":1.2,"x_limits":[[-1.3,1.3],[0.5,1.5],[0.5,1.3]]}
+    expect: "对同一直线上的中心位置，C1、C2、C3 分别给出闭区间 [−1.3,1.3]、[0.5,1.5]、[0.5,1.3] 米，传输延迟不重复计入。"
+    test_targets: ["TGH_Planner/plan_env/test/test_bounds.cpp","TGH_Planner/plan_env/test/test_sweep.cpp"]
+  inconsistent_bounds:
+    capability: spatiotemporal-corridors
+    scenario: "不可信或矛盾的预测"
+    input: "C3 的加速度界缺失、运动模型矛盾或交集为空"
+    oracle: {"ra":["missing","empty_intersection"],"rv_valid":[true,false],"expect":["C1","reject"]}
+    expect: "若独立有效的 C1 界仍覆盖该时段则退回 C1 并标记原因，否则拒绝该时段。两种情况均不得删除目标。"
+    test_targets: ["TGH_Planner/plan_env/test/test_bounds.cpp","TGH_Planner/plan_env/test/test_sweep.cpp"]
+  outside_horizon:
+    capability: spatiotemporal-corridors
+    scenario: "有效期不足"
+    input: "请求的行驶或停车时段超过全部有效边界覆盖范围，或早于观测且没有该段历史"
+    oracle: {"valid":[10,12],"request":[[11,12.01],[9.9,10.2]],"reject":2}
+    expect: "返回未覆盖并拒绝相应候选，不将预测末点延长为静止目标。"
+    test_targets: ["TGH_Planner/plan_env/test/test_bounds.cpp","TGH_Planner/plan_env/test/test_sweep.cpp"]
+  midspan_crossing:
+    capability: spatiotemporal-corridors
+    scenario: "两端无碰撞但中间横穿"
+    input: "障碍物在一秒内沿 y 从 −1 米匀速移至 1 米，横坐标固定为 4 米，要求整段包含点 (4,0)"
+    oracle: {"id":7,"x":4,"y":[-1,1],"t":[0,1],"required":[4,0],"blocked_by":7}
+    expect: "即使两端均空闲，也拒绝包含该点的整段走廊并定位冲突目标。"
+    test_targets: ["TGH_Planner/plan_env/test/test_sweep.cpp","TGH_Planner/plan_env/test/test_bounds.cpp"]
+  footprint_unknown:
+    capability: spatiotemporal-corridors
+    scenario: "点能通过而车体或未知边界不允许"
+    input: "可用通道宽 0.9 米，车宽 0.8 米且每侧误差 0.1 米，或唯一可用区域包含未知栅格"
+    oracle: {"width":0.9,"car":0.8,"margin":0.1,"other":"unknown","feasible":[false,false]}
+    expect: "两种输入均无可发布的走廊，分别记录净空不足与未知区域，不能以二值图的空闲标记放行。"
+    test_targets: ["TGH_Planner/plan_env/test/test_sweep.cpp"]
+  track_world_cloud:
+    capability: environment-map
+    scenario: "从未编号回波建立轨迹"
+    input: "没有模拟目标话题，同一目标连续五次在世界系沿直线移动，每 0.1 秒前进 0.1 米，雷达自身也在运动"
+    oracle: {"stamps":[10,10.1,10.2,10.3,10.4],"world_x":[0,0.1,0.2,0.3,0.4],"ego_v":0.5,"v_range":[0.8,1.2]}
+    expect: "持续关联到同一编号，最后观测时间取末帧时间戳，速度方向正确且估计值与 1 m/s 之差不超过 0.2 m/s，外形非空，标明不确定性与有效期。"
+    test_targets: ["TGH_Planner/plan_env/test/test_research_map.cpp","TGH_Planner/plan_env/test/test_tracker.cpp"]
+  snapshot_health:
+    capability: environment-map
+    scenario: "丢帧乱序与时钟回退"
+    input: "先收到有效空场观测，之后缺少变换、到达重复或乱序帧、持续断流，最后仿真时钟回退"
+    oracle: {"stamps":[12,12.1,12,11.9],"tf_missing":12.1,"tf_timeout_ms":20,"stale_at":13,"clock_reset":0,"last_valid":12}
+    expect: "健康空场可用。异常帧不推进观测时间，变换等待有界。持续断流标为失效。时钟回退后旧快照和旧目标失效，重新观测前不得报告道路畅通。"
+    test_targets: ["TGH_Planner/plan_env/test/test_dynamic_scene.cpp","TGH_Planner/plan_env/test/test_research_map.cpp","TGH_Planner/plan_manage/test/test_research.cpp"]
+  occlusion_reacquire:
+    capability: environment-map
+    scenario: "目标短时遮挡和重现"
+    input: "已跟踪运动目标在墙后暂时消失，随后仍在关联范围内重现"
+    oracle: {"id":3,"visible":[true,false,false,true],"gap_s":0.2,"gate":"unique","reacquired":3}
+    expect: "遮挡期间保留有界占据并随时间扩大，未覆盖时标失效。通过关联门限且无歧义的重现恢复同一编号，不能在缺测时更新最后实测时间。"
+    test_targets: ["TGH_Planner/plan_env/test/test_tracker.cpp","TGH_Planner/plan_manage/test/test_research.cpp","openspec/changes/archive/2026-12-18-add-topology-guided-spatiotemporal-planning/tests/tracking_contract.cpp"]
+  ray_layers:
+    capability: environment-map
+    scenario: "动态回波不清空墙后或固化成墙"
+    input: "射线先遇移动目标，目标后有未知区和已确认墙体，目标离开后连续有效观测确认原位置空闲"
+    oracle: {"hit":2,"occluded":3,"wall":4,"layers":["2D","3D"],"free_hits":3,"threshold":3,"after":[0,-1,1]}
+    expect: "二维和三维投影均不把遮挡区清空或删除墙体。原位置的短期占据及相应膨胀和距离场残影在空闲证据达到阈值后消退。"
+    test_targets: ["TGH_Planner/plan_env/test/test_ray_layers.cpp","TGH_Planner/plan_env/test/test_research_map.cpp"]
+  tentative_occupied:
+    capability: environment-map
+    scenario: "未确认或静止目标仍有占据"
+    input: "只有首帧回波、关联冲突或目标短暂停住且尚未观测到其离开"
+    oracle: {"state":["first","ambiguous","stopped"],"free_count":0}
+    expect: "对应位置仍受即时占据、可信静态证据或保守动态范围约束，不因缺少速度而释放通道。"
+    test_targets: ["TGH_Planner/plan_env/test/test_tracker.cpp","TGH_Planner/plan_env/test/test_ray_layers.cpp","openspec/changes/archive/2026-12-18-add-topology-guided-spatiotemporal-planning/tests/tracking_contract.cpp"]
+  legacy_best:
+    capability: planning-management
+    scenario: "前组有可评分的候选路径"
+    input: "研究模式关闭，候选路径均有足够的有效路径点可计算评分"
+    oracle: {"research":false,"front":2,"expect":"lowest_cost"}
+    expect: "规划器选择综合代价最小的路径，返回其稠密采样点，并将稀疏路径点作为 `world` 系下的 `nav_msgs/Path` 发布到 `/TopoPlan/guide_path`。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/plan_manage/test/test_routes.cpp"]
+  legacy_empty:
+    capability: planning-management
+    scenario: "两组均为空"
+    input: "研究模式关闭，当前前组和后组均无候选路径"
+    oracle: {"research":false,"front":0,"back":0,"publish_count":0}
+    expect: "引导路径选择返回空序列，本次不发布新的引导路径。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/plan_manage/test/test_routes.cpp"]
+  legacy_cache:
+    capability: planning-management
+    scenario: "局部搜索保留最近一次非空引导"
+    input: "研究模式关闭，B 样条分支本轮得到空引导，且局部搜索此前已缓存非空引导"
+    oracle: {"research":false,"cache":"prior","new_paths":0,"use":"prior"}
+    expect: "本轮二维车辆搜索继续接收最近缓存的非空引导路径。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/plan_manage/test/test_routes.cpp"]
+  reject_old_guide:
+    capability: planning-management
+    scenario: "新目标无有效候选"
+    input: "旧目标有缓存，新目标仅有穿墙直线或候选为空"
+    oracle: {"goal":[1,2],"new":["wall","empty"],"publish":0}
+    expect: "不复用旧引导，不发布上述路径，进入本轮无解处理。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_routes.cpp"]
+  legacy_cmu:
+    capability: planning-management
+    scenario: "关闭 B 样条局部规划"
+    input: "研究模式关闭，`B_Spline_LocalPlanner=false` 且完成本次拓扑规划调用"
+    oracle: {"research":false,"spline":false,"trajectory_count":0}
+    expect: "本次调用跳过局部轨迹生成，不发布 `/planning/bspline`，并在下一次执行状态回调转入重规划。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/plan_manage/test/test_modes.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  legacy_tgh:
+    capability: planning-management
+    scenario: "启用二维 B 样条并重新规划"
+    input: "研究模式关闭，`B_Spline_LocalPlanner=true`，已有执行中的轨迹，状态机进入二维重规划"
+    oracle: {"research":false,"spline":true,"old":"active","replan_before_search":true}
+    expect: "规划器采用最新里程计的位置、速度和朝向，从旧轨迹取当前加速度，并在尝试新规划前发布 `/planning/replan` 空消息。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/plan_manage/test/test_modes.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  mode_guard:
+    capability: planning-management
+    scenario: "研究模式装配与默认值"
+    input: "分别加载原入口、研究入口和误配为差速或关闭 B 样条的研究配置"
+    oracle: {"launch":["default","research","diff","no_spline"],"result":["off","on","reject","reject"],"wheelbase_m":0.7,"steering_deg":35.5,"min_radius_m":0.9813638061334352,"angle_tol_rad":1e-6}
+    expect: "原入口研究模式关闭。研究入口中地图、规划、控制、仿真共用时钟和一致的车体参数，预搜索不发截断通知。错误组合在输出控制前拒绝启动。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_build.py","TGH_Planner/plan_manage/test/test_modes.py","TGH_Planner/bspline_opt/test/test_retime.cpp","TGH_Planner/plan_manage/test/test_research.cpp","Utils/traj_analysis/test/test_closed_loop.py"]
+  legacy_clearance:
+    capability: planning-management
+    scenario: "候选运动或 Dubins 连接过近"
+    input: "研究模式关闭，任一被检查的平面采样点到障碍的距离小于 `search_2D/obs_dis`"
+    oracle: {"research":false,"clearance":0.1,"min":0.2,"accept":false}
+    expect: "搜索排除对应的候选运动或拒绝这次 Dubins 连接。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/path_searching/test/test_timed_search.cpp"]
+  legacy_retry:
+    capability: planning-management
+    scenario: "首次搜索和重试都找不到路径"
+    input: "研究模式关闭，首次搜索返回 `NO_PATH`，重置并取消初始直行扩展后仍返回 `NO_PATH`"
+    oracle: {"research":false,"paths_found":[false,false],"keep_goal":true}
+    expect: "本次调用返回失败，不发布新 B 样条，状态机保留目标并进入重新生成阶段。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp"]
+  timed_search:
+    capability: planning-management
+    scenario: "同一位置在不同时间到达"
+    input: "通道只在 [2,3] 秒阻塞，存在满足转向及加减速约束的晚到方案，另有过早穿越的运动扩展与直连"
+    oracle: {"blocked":[2,3],"arrive":[2.5,4.5],"wait_s":2,"accepted":[4.5]}
+    expect: "两种过早穿越均被拒绝，晚到状态可单独保留，输出采样保留等待时长与时间顺序。"
+    test_targets: ["TGH_Planner/path_searching/test/test_timed_search.cpp","TGH_Planner/plan_manage/test/test_windows.cpp"]
+  legacy_goal:
+    capability: planning-management
+    scenario: "可替换的受阻目标"
+    input: "研究模式关闭，执行期间目标净距不大于 0.3 米，邻域候选的最大净距大于 0.3 米"
+    oracle: {"research":false,"clearance":0.2,"best":0.5,"replan":true}
+    expect: "规划器选用净距最大的候选作为目标并转入重规划。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp"]
+  legacy_ahead:
+    capability: planning-management
+    scenario: "当前地图上的前向采样点过近"
+    input: "研究模式关闭，从轨迹当前时刻向前以 0.02 秒步长检查，在轨迹结束前且前一采样点到当前轨迹点的直线距离小于 6 米时，发现当前地图净距小于 0.15 米"
+    oracle: {"research":false,"distance":3,"clearance":0.1,"replan":true}
+    expect: "碰撞检查返回失败，执行状态转入重规划。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp"]
+  revoke_conflict:
+    capability: planning-management
+    scenario: "执行期间新出现横穿目标"
+    input: "已发布轨迹在下一次观测后不再可行"
+    oracle: {"traj_id":8,"target_id":7,"first_conflict_s":1.25,"revoked":8}
+    expect: "撤销受影响的轨迹，保留导航目标，记录首个冲突的目标编号与时间。仅允许执行复核通过的替代轨迹或进入制动处置。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_execution.cpp","TGH_Planner/plan_manage/test/test_replay.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  yield_in_place:
+    capability: planning-management
+    scenario: "短时横穿后沿短路通过"
+    input: "短路 [2,3] 秒冲突，短路 [4,5] 秒可行且综合代价 4，绕行代价 6，P1 固定选短路原时段"
+    oracle: {"short":[null,4],"long":[6],"winners":[null,"short_late","short_late"]}
+    expect: "P1 无可行通行解，P2 与 P3 均选择延迟通过短路，P3 不发布试算支路。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_windows.cpp","TGH_Planner/plan_manage/test/test_research.cpp","TGH_Planner/plan_manage/test/test_routes.cpp","Utils/traj_analysis/test/test_closed_loop.py"]
+  detour:
+    capability: planning-management
+    scenario: "持续阻断时选择独立支路"
+    input: "短路在当前时域所有通过时刻均不可行，长路不经过阻塞点且可行"
+    oracle: {"short":[null,null],"long":[6],"winner":"long","commits":1}
+    expect: "P2 本轮不切换到其他拓扑，P3 选择长路并只提交一个有效轨迹编号。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_windows.cpp","TGH_Planner/plan_manage/test/test_routes.cpp","TGH_Planner/plan_manage/test/test_research.cpp","dynamicvoronoi/test/test_trial_plan.cpp","TGH_Planner/plan_manage/test/test_replay.py"]
+  margin_order:
+    capability: planning-management
+    scenario: "等代价时选择更大时间裕度"
+    input: "除时间裕度外各项代价相同，两条路线可容纳的额外延迟分别为 0.1 和 0.4 秒，裕度权重为正"
+    oracle: {"slack_s":[0.1,0.4],"preferred":2,"reverse_order":true}
+    expect: "选第二条路线，重排候选输入后结果一致，相同裕度再按在用路线优先和稳定编号消除歧义。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_windows.cpp"]
+  hold_resume:
+    capability: planning-management
+    scenario: "两路阻塞后恢复"
+    input: "两条路径都暂时不可行，存在可验证的制动和停车区，停稳后通道恢复可用"
+    oracle: {"available":[0,0,1],"goals":1,"order":["BRAKE","HOLD","TRACK"]}
+    expect: "先制动并保持等待，同一目标在新观测和实测车态下恢复规划，不要求再次发送目标。"
+    test_targets: ["TGH_Planner/path_searching/test/test_timed_search.cpp","TGH_Planner/plan_manage/test/test_replay.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  budget_fault:
+    capability: planning-management
+    scenario: "预算或有效期耗尽"
+    input: "候选在 100 ms 预算后才返回，或提交前观测失效，且没有可验证的剩余轨迹或停车区"
+    oracle: {"budget_ms":100,"elapsed_ms":101,"other":"stale","fallback_valid":false,"commits":0,"fault":true}
+    expect: "新通行轨迹发布数为零，触发受限减速，显式记录未能验证停车与失败原因，不能报告成功或安全。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_research.cpp","TGH_Planner/plan_manage/test/test_execution.cpp","TGH_Planner/plan_manage/test/test_replay.py","car_simulator/car_mpc/test/test_brake.cpp"]
+  legacy_retime:
+    capability: local-trajectory
+    scenario: "位置样条首次可行性检查未通过"
+    input: "研究模式关闭，初始时间分配未通过速度或加速度检查，且 ROS 仍在运行"
+    oracle: {"research":false,"first_pass":false,"max_rounds":3}
+    expect: "轨迹生成器最多执行三轮时间重分配，以所得节点向量计算位置轨迹时长及其一阶、二阶导数轨迹。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/bspline_opt/test/test_retime.cpp"]
+  legacy_yaw:
+    capability: local-trajectory
+    scenario: "生成偏航样条"
+    input: "研究模式关闭，最终位置轨迹时长为正数 T 秒"
+    oracle: {"research":false,"duration_s":1,"segments":4,"yaw_dt":0.25}
+    expect: "偏航分段数为向上取整的 `T / 0.3`，偏航节点间隔为 T 除以该分段数。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_legacy.cpp","TGH_Planner/bspline_opt/test/test_retime.cpp"]
+  retime_conflict:
+    capability: local-trajectory
+    scenario: "重定时改变相遇时刻"
+    input: "原轨迹在 [1,2] 秒通过通道，时间调整后改为 [2.5,3.5] 秒，障碍物占据 [3,4] 秒"
+    oracle: {"before":[1,2],"after":[2.5,3.5],"blocked":[3,4],"pass":[true,false]}
+    expect: "原判定失效，调整后的冲突轨迹不得发布。替代解必须用新节点及生效时间重新检验。"
+    test_targets: ["TGH_Planner/bspline_opt/test/test_retime.cpp"]
+  late_solution:
+    capability: local-trajectory
+    scenario: "计算期间出现更新"
+    input: "求解使用的快照与提交前最新快照不同，或计划生效时间已错过"
+    oracle: {"versions":[5,6],"changed":"crossing","missed_start":true,"reject":2}
+    expect: "以最新可用快照重新验证交接及完整轨迹，新冲突或过时解均不提交，不能只改起始时间。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_research.cpp","TGH_Planner/plan_manage/test/test_execution.cpp"]
+  shared_support:
+    capability: local-trajectory
+    scenario: "共享控制点不可行"
+    input: "两段单独均有非空走廊，但共享控制点所需的横坐标区间 [0,1] 与 [2,3] 不相交，或固定点越界"
+    oracle: {"left":[0,1],"right":[2,3],"fixed_x":1.1,"reject":2}
+    expect: "分别判定不可行，不以低代价或单个采样点满足条件代替整段约束。"
+    test_targets: ["TGH_Planner/bspline_opt/test/test_support.cpp","TGH_Planner/bspline_opt/test/test_constrained_solver.cpp"]
+  valid_support:
+    capability: local-trajectory
+    scenario: "非均匀节点和完整支撑"
+    input: "节点向量为 [−3,−2,−1,0,0.4,1.5,2,3,4] 秒且五个支撑点均在共同可行区域内"
+    oracle: {"knots":[-3,-2,-1,0,0.4,1.5,2,3,4],"support":[[0,1,2,3],[1,2,3,4]],"duration_s":1.5}
+    expect: "两段区间分别约束第 0 至 3、1 至 4 号点，覆盖时长为 1.5 秒，验证通过后可按原消息重建位置和同长偏航。"
+    test_targets: ["TGH_Planner/bspline_opt/test/test_support.cpp","TGH_Planner/bspline_opt/test/test_constrained_solver.cpp","TGH_Planner/bspline_opt/test/test_retime.cpp"]
+  vehicle_bounds:
+    capability: local-trajectory
+    scenario: "几何可行但车辆不可执行"
+    input: "轴距 0.5 米、最大转角 45 度，运动段曲率为 2.1 每米，或输入超速、超加速度、转角变化率超限、非有限结果、失败解"
+    oracle: {"wheelbase_m":0.5,"steering_deg":45,"kappa":2.1,"other":["speed","acc","steer_rate","nan","failure"],"accepted":0}
+    expect: "逐一拒绝越界或无效候选，失败后不提交旧优化缓存。"
+    test_targets: ["TGH_Planner/bspline_opt/test/test_constrained_solver.cpp","TGH_Planner/bspline_opt/test/test_vehicle.cpp","TGH_Planner/bspline_opt/test/test_retime.cpp","TGH_Planner/bspline_opt/test/test_nlopt_faults.cpp"]
+  no_early_start:
+    capability: car-simulator
+    scenario: "未来轨迹不得提前起步"
+    input: "车辆已停稳，收到开始时间为 12 秒的合法新轨迹，当前为 11.95 秒且控制前瞻为 0.08 秒"
+    oracle: {"now":11.95,"lead":0.08,"start":12,"positive_before":0}
+    expect: "在 12 秒之前保持停车，新轨迹实际生效后才允许起步。"
+    test_targets: ["car_simulator/car_mpc/test/test_handover.cpp","car_simulator/car_mpc/test/test_hold.cpp","TGH_Planner/plan_manage/test/test_replay.py"]
+  reject_stale_motion:
+    capability: car-simulator
+    scenario: "撤销或乱序消息不能解锁"
+    input: "当前已撤销至编号 8，依次收到 7、8、过期的 9 及本轮有效的 10"
+    oracle: {"fence":8,"ids":[7,8,9,10],"expired":[9],"accept":[10]}
+    expect: "前三条均不恢复行驶，仅接受有效的 10，重置后旧批次也无法恢复控制。"
+    test_targets: ["car_simulator/car_mpc/test/test_handover.cpp","car_simulator/car_mpc/test/test_brake.cpp","TGH_Planner/plan_manage/test/test_execution.cpp"]
+  stationary_hold:
+    capability: car-simulator
+    scenario: "零速保持及恢复"
+    input: "车辆已进入等待，实测速度绝对值连续三个周期不超过 0.02 m/s，放行前等待 1 秒"
+    oracle: {"v_max":0.02,"cycles":3,"hold_s":1,"drift_m_max":0.03,"min_v":0}
+    expect: "等待期指令及航向均有限，不反向，不提前起步，实测位置漂移不超过 0.03 米，只有新的有效解可以恢复。"
+    test_targets: ["TGH_Planner/bspline_opt/test/test_vehicle.cpp","car_simulator/car_mpc/test/test_hold.cpp","car_simulator/car_mpc/test/test_brake.cpp","car_simulator/car_mpc/test/test_brake_sim.py","TGH_Planner/plan_manage/test/test_replay.py"]
+  brake_on_failure:
+    capability: car-simulator
+    scenario: "首次求解失败或规划断流"
+    input: "以 1 m/s 行驶时控制首次求解失败，或规划更新超时"
+    oracle: {"v":1,"triggers":["solver","timeout"],"brake_within_cycles":1,"missing_odom":"unconfirmed"}
+    expect: "在下一控制周期触发受限制动，无旧加速复用。新鲜里程计确认减速至停稳，失去里程计则报告未确认停车。"
+    test_targets: ["car_simulator/car_mpc/test/test_brake.cpp","car_simulator/car_mpc/test/test_brake_sim.py","TGH_Planner/plan_manage/test/test_execution.cpp"]
+  truth_isolation:
+    capability: experiment-tools
+    scenario: "断开真值后规划输入不变"
+    input: "同一固定回放分别启用和断开评测真值，额外注入一条相反的模拟目标轨迹"
+    oracle: {"replay":"same_cloud","injected":"opposite","truth_subscribers_planner":0,"missing_clearance":null}
+    expect: "规划侧无目标真值订阅，观测快照及确定性回放选择不变。评测侧缺真值时净距和碰撞标为不可评测。"
+    test_targets: ["Utils/traj_analysis/test/test_isolation.py","Utils/traj_analysis/test/test_matrix.py","Utils/traj_analysis/test/test_closed_loop.py","Utils/traj_analysis/test/test_score.py"]
+  measured_contact:
+    capability: experiment-tools
+    scenario: "用实际车体判定碰撞"
+    input: "车辆参考轨迹未碰撞，实际里程计对应的车体在两帧之间与障碍物相交，场景有 20 米横向偏移"
+    oracle: {"offset_x":20,"ego_x":0,"obstacle_sim_x":[19,21],"r_sum":0.6,"contacts":1}
+    expect: "对齐后记录一次碰撞，实测最小净距不大于零，不以参考轨迹或展示轨迹代替。"
+    test_targets: ["Utils/traj_analysis/test/test_score.py","Utils/traj_analysis/test/test_fixtures.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  paired_matrix:
+    capability: experiment-tools
+    scenario: "独立变化走廊与规划策略"
+    input: "使用预先登记的同一批种子运行实验矩阵"
+    oracle: {"seeds":[1,20],"fixed_p":"P2","fixed_c":"C3","budget_ms":100,"mismatch":"reject_pair"}
+    expect: "可分别提取固定 P2 的 C0 至 C3 和固定 C3 的 P1 至 P3，另有原版 TGH、仅预测检查、方案 A 和关闭时间联合优化的配对记录。缺组或预算不同须指出，不输出有效配对结论。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_research.cpp","Utils/traj_analysis/test/test_matrix.py","Utils/traj_analysis/test/test_summary.py"]
+  include_failures:
+    capability: experiment-tools
+    scenario: "失败样本保留在分母"
+    input: "4 次运行中两次分别在 8、12 秒到达，另两次分别碰撞和未到达，截止为 60 秒"
+    oracle: {"time":[8,12,null,null],"collision":[0,0,1,0],"cap":60,"p95":60,"arrival":0.5,"collision_rate":0.25}
+    expect: "到达率为 50%，碰撞率为 25%，以截止时间计入两次失败后全样本通行时间 P95 为 60 秒，单列成功样本耗时及失败原因。"
+    test_targets: ["Utils/traj_analysis/test/test_summary.py","Utils/traj_analysis/test/test_matrix.py"]
+  closed_loop_four:
+    capability: experiment-tools
+    scenario: "未知场景闭环回归"
+    input: "从空地图起步，在短时横穿、双通道长阻塞、单通道等待及盲角突然出现四组确定性可避让场景中各运行一次完整算法"
+    oracle: {"fixtures":["cross","fork","hold","blind"],"seeds":[1],"collision":0,"arrived":4,"cutoff":60}
+    expect: "四次均用在线点云建立目标、无碰撞且截止前到达。分别观察到延迟通过、选择支路、停稳后恢复、首次可见后复核，记录从观测到控制生效的时间。"
+    test_targets: ["Utils/traj_analysis/test/test_fixtures.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  display_handover:
+    capability: local-trajectory
+    scenario: "未来轨迹无提前展示与记录"
+    input: "在 11.95 秒收到 12 秒生效的轨迹，分别测试没有旧轨迹、仍有合法旧轨迹和新轨迹生效前被撤销"
+    oracle: {"now":11.95,"start":12,"previous":[false,true],"revoked_before_start":true,"early_new_samples":0,"nonfinite":0}
+    expect: "无旧轨迹时不新增期望点或记录，有旧轨迹时仅显示旧轨迹。新轨迹仅在 12 秒起且未撤销时出现，所有记录的位置和偏航均有限。"
+    test_targets: ["TGH_Planner/plan_manage/test/test_display.py","Utils/traj_analysis/test/test_closed_loop.py"]
+  controller_exit:
+    capability: car-simulator
+    scenario: "运动中控制进程退出"
+    input: "在隔离仿真中以 1 m/s 行驶时停止 MPC 进程，并分别测试暂停服务正常和无响应"
+    oracle: {"speed":1,"pause":["available","timeout"],"result":["paused_then_end","end"],"arrivals":0,"resumed":false}
+    expect: "独立监督器检出断流后暂停仿真，暂停无响应时终止本轮进程组。两种运行均留下控制丢失记录，计为未到达且不自动恢复，不声称停稳。"
+    test_targets: ["car_simulator/car_mpc/test/test_controller_exit.py","Utils/traj_analysis/test/test_summary.py","Utils/traj_analysis/test/test_closed_loop.py"]

@@ -1,0 +1,187 @@
+--- a/Utils/traj_analysis/scripts/record_trial.py
++++ b/Utils/traj_analysis/scripts/record_trial.py
+@@ -36,4 +36,5 @@
+     return (on['truth_count'] == opposite['truth_count'] > 0 and off['truth_count'] == 0
+             and on['truth_sha'] != opposite['truth_sha']
++            and any(choice[1] != 'FAULT' for choice in on['choices'])
+             and all(audit_graph(r['graph']) and r['choices'] and
+                     r['choices'] == records[0]['choices'] and
+@@ -238,9 +239,16 @@
+ 
+ 
+-def frame_times(stamp, latest, previous_scan=0.):
++def frame_times(stamp, latest, previous_scan=0., planning=True):
+     """Feed each recorded scan before advancing the 10 Hz planning clock."""
+     if stamp <= previous_scan:
+         return None
+-    return stamp + .020, max(stamp + .050, latest + .100001)
++    # A short startup interval can put the next scan's nominal receive
++    # time before the previous plan. A /clock rewind clears the ROS goal.
++    receive = max(stamp + .020, latest + .000001)
++    # Before the first goal there is no previous planning round to wait
++    # for. Carrying a 100 ms delay forward would age out the odometry.
++    if not planning:
++        return receive, receive + .030
++    return receive, max(stamp + .050, latest + .100001)
+ 
+ 
+@@ -323,5 +331,5 @@
+             elif topic == CLOUD:
+                 stamp = msg.header.stamp.to_sec()
+-                times = frame_times(stamp, plan, previous_scan)
++                times = frame_times(stamp, plan, previous_scan, planning=planning)
+                 if times is None:
+                     # Deliver duplicates and out-of-order frames, but never
+--- a/Utils/traj_analysis/test/test_isolation.py
++++ b/Utils/traj_analysis/test/test_isolation.py
+@@ -11,5 +11,5 @@
+         graph = [['/jackal/velodyne/velodyne_points', ['/fast_planner_node']],
+                  ['/gazebo/model_states', ['/trial_recorder']]]
+-        record = dict(graph=graph, cloud_sha='e8', choices=[[1, 3, 'TRACK', 7]])
++        record = dict(graph=graph, cloud_sha='e8', choices=[[1, 'TRACK', 7, []]])
+         variants = [dict(record, truth=mode, truth_sha=mode, truth_count=int(mode != 'off')) for mode in ('on', 'off', 'opposite')]
+         self.assertTrue(verify_replays(variants))
+@@ -17,5 +17,7 @@
+         self.assertFalse(verify_replays([dict(r, truth_count=0) for r in variants]))
+         self.assertFalse(verify_replays([dict(r, truth_sha='same') for r in variants]))
+-        variants[-1]['choices'] = [[1, 3, 'HOLD', 1]]
++        faults = [dict(r, choices=[[1, 'FAULT', 0, []]]) for r in variants]
++        self.assertFalse(verify_replays(faults))
++        variants[-1]['choices'] = [[1, 'HOLD', 1, []]]
+         self.assertFalse(verify_replays(variants))
+         self.assertFalse(verify_replays([dict(r, choices=[]) for r in variants]))
+@@ -36,4 +38,22 @@
+                 self.assertGreater(plan, latest + .1)
+             latest = plan
++
++    def test_replay_short_startup_interval(self):
++        from record_trial import frame_times
++        # The first scans in a real Gazebo recording were only 29 ms apart.
++        latest = previous = 0.
++        for stamp in (.173, .202, .301, .400, .500, .600, .700, .800, .901, 1.001, 1.101):
++            planning = stamp > .901
++            receive, plan = frame_times(stamp, latest, previous, planning=planning)
++            self.assertGreater(receive, latest)
++            self.assertGreaterEqual(receive, stamp + .020)
++            self.assertLess(receive, plan)
++            if planning:
++                self.assertGreater(plan, latest + .1)
++            if stamp == .901:
++                # The last recorded odometry before this first goal frame.
++                self.assertLessEqual(plan - .869, .1)
++            self.assertLess(plan - stamp, .08)
++            previous, latest = stamp, plan
+ 
+     def test_replay_duplicate_scan(self):
+--- a/Utils/traj_analysis/scripts/score_trial.py
++++ b/Utils/traj_analysis/scripts/score_trial.py
+@@ -348,4 +348,12 @@
+ 
+ 
++def command_coverage(commands, start, end):
++    """Require a usable derivative and the same 100 ms coverage as odometry."""
++    if len(commands) < 2:
++        return False
++    gaps = np.diff(commands[:, 0], prepend=start, append=end)
++    return bool(gaps.max() <= .1 + 1e-9)
++
++
+ def score(spec, rec):
+     t0 = rec['t0']
+@@ -375,6 +383,17 @@
+     if gap:
+         out.update(collision=None, clearance_m=None, contacts=None, first_contact_s=None)
+-    evidence = (spec.get('group') in (None, 'original') or
+-                execution_evidence(window, end, arrived_at is not None))
++    # The research controller publishes even while stopped. The legacy
++    # controller can be silent until a reference arrives and is descriptive only.
++    research = spec.get('group') not in (None, 'original')
++    commands_ok = not research or command_coverage(commands, t0, end)
++    evidence = True
++    if research:
++        # State is latched and only changes on transitions. A stationary run
++        # can stay in HOLD without publishing a second status after the goal.
++        initial = any(t <= t0 and state in ('BRAKE', 'HOLD', 'TRACK', 'UNVERIFIED_STOP')
++                      for t, state in rec.get('control', []))
++        tracked = any(state == 'TRACK' for _, state in window['control'])
++        evidence = (commands_ok and initial and (not window['active'] or tracked)
++                    and execution_evidence(window, end, arrived_at is not None))
+     reason = rec.get('failure')
+     if not evidence and not reason:
+@@ -403,7 +422,7 @@
+                length_m=float(np.linalg.norm(np.diff(odom[:, 1:3], axis=0), axis=1).sum()),
+                wait_s=float(np.diff(odom[:, 0])[np.abs(odom[:-1, 4]) <= .02].sum()),
+-               peak_steer_rad=float(abs(commands[:, 2]).max()) if len(commands) else None,
++               peak_steer_rad=float(abs(commands[:, 2]).max()) if commands_ok and len(commands) else None,
+                jerk_sq_integral=float(np.sum(np.diff(commands[:, 1]) ** 2 /
+-                                             np.diff(commands[:, 0]))) if len(commands) > 1 else None)
++                                             np.diff(commands[:, 0]))) if commands_ok and len(commands) > 1 else None)
+     from record_trial import audit_graph
+     isolated = audit_graph(rec.get('graph', [])) and audit_graph(rec.get('end_graph', []))
+@@ -412,6 +431,5 @@
+                 and isolated and len(rec.get('goals', [])) == 1 and bool(rec.get('clouds'))
+                 and out['collision'] is not None and not rec.get('failure') and
+-                (len(commands) > 0 or spec.get('group') == 'original') and
+-                (spec.get('group') == 'original' or bool(window['decisions'])))
++                (spec.get('group') == 'original' or (len(commands) > 0 and bool(window['decisions']))))
+     out.update(behavior=behavior(spec, window), isolated=isolated, complete=recorded)
+     return out
+--- a/Utils/traj_analysis/test/test_score.py
++++ b/Utils/traj_analysis/test/test_score.py
+@@ -103,7 +103,9 @@
+                            truth=[[t, 21, 0] for t in (10, 10.02)], clouds=[[10., 200]],
+                            decisions=[event], active=[[10.01, 1]],
++                           control=[[9.9, 'HOLD'], [10.01, 'TRACK']],
+                            publications=[dict(id=1, stamp=10., start=10.01)])
+         self.assertTrue(score(spec, self.record)['complete'])
+         for missing in (dict(publications=[]), dict(active=[]), dict(active=[], publications=[]),
++                        dict(control=[]), dict(control=[[9.9, 'HOLD']]),
+                         dict(publications=2*self.record['publications']),
+                         dict(publications=[dict(id=2, stamp=10., start=10.01)])):
+@@ -120,4 +122,39 @@
+         withdrawn['invalid'] = []
+         self.assertFalse(score(spec, withdrawn)['complete'])
++
++    def test_truncated_commands_cannot_be_paired(self):
++        from score_trial import score
++        from summarize_trials import compare
++        spec = dict(self.run_spec, group='C3_P3', seed=1, cutoff=.4)
++        graph = [['/trial/cloud', ['/fast_planner_node']]]
++        times = [10. + i * .01 for i in range(41)]
++        commands = [[t, float(i == 18), .6 if i == 18 else 0.] for i, t in enumerate(times)]
++        rec = dict(t0=10., graph=graph, end_graph=graph, goals=[[10., [[0, 0]]]],
++                   clouds=[[10., 200]], control=[[9.9, 'HOLD'], [10.01, 'TRACK']],
++                   odom=[[t, 0, 0, 0, .1 if i < 38 else 0.] for i, t in enumerate(times)],
++                   truth=[[t, 21, 0] for t in times], commands=commands, active=[[10.01, 1]],
++                   decisions=[dict(stamp=10., action='TRACK', committed=True, trajectory_id=1,
++                                   observation_stamp=10., plan_ms=20.)],
++                   publications=[dict(id=1, stamp=10., start=10.01)])
++        good = dict(spec, **score(spec, rec))
++        self.assertTrue(good['complete'] and good['arrived'])
++        self.assertEqual(good['peak_steer_rad'], .6)
++        self.assertGreater(good['jerk_sq_integral'], 0.)
++        base = dict(good, group='C3_P2')
++        self.assertTrue(compare([good, base], 'C3_P3', 'C3_P2', [1])['valid'])
++        for part, kept in [('head', commands[-3:]), ('middle', commands[:10] + commands[28:]),
++                           ('tail', commands[:20]), ('empty', [])]:
++            with self.subTest(part=part):
++                out = dict(spec, **score(spec, dict(rec, commands=kept)))
++                self.assertFalse(out['complete'])
++                self.assertFalse(out['arrived'])
++                self.assertEqual(out['time_s'], spec['cutoff'])
++                self.assertIsNone(out['peak_steer_rad'])
++                self.assertIsNone(out['jerk_sq_integral'])
++                self.assertFalse(compare([out, base], 'C3_P3', 'C3_P2', [1])['valid'])
++        contact = score(spec, dict(rec, commands=commands[-3:], truth=[[t, 20, 0] for t in times]))
++        self.assertTrue(contact['collision'])
++        self.assertEqual(contact['reason'], 'COLLISION')
++        self.assertFalse(contact['complete'])
+ 
+     def test_late_revoke_through_cannot_replace_a_missing_activation(self):
+@@ -148,5 +185,5 @@
+         self.record.update(graph=graph, end_graph=graph, goals=[[10., [[8, 0]]]],
+                            truth=[[t, 21, 0] for t in (10, 10.02)], clouds=[[10., 200]],
+-                           decisions=[dict(stamp=10., action='HOLD', committed=False)])
++                           control=[[9.9, 'HOLD']], decisions=[dict(stamp=10., action='HOLD', committed=False)])
+         stopped = score(spec, self.record)
+         self.assertEqual(stopped['reason'], 'TIMEOUT')

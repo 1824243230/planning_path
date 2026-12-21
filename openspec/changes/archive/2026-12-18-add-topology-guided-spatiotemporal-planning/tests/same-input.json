@@ -1,0 +1,49 @@
+{
+  "matched": 166,
+  "safe": 117,
+  "unsafe": 0,
+  "groups": {
+    "C0_P2": {
+      "attempted": 166,
+      "unmatched": 0,
+      "false_rejections": 0,
+      "missed": 0,
+      "false_rejection_rate": 0.0,
+      "miss_rate": null
+    },
+    "C1_P2": {
+      "attempted": 166,
+      "unmatched": 0,
+      "false_rejections": 1,
+      "missed": 0,
+      "false_rejection_rate": 0.008547008547008548,
+      "miss_rate": null
+    },
+    "C2_P2": {
+      "attempted": 166,
+      "unmatched": 0,
+      "false_rejections": 6,
+      "missed": 0,
+      "false_rejection_rate": 0.05128205128205128,
+      "miss_rate": null
+    },
+    "C3_P2": {
+      "attempted": 166,
+      "unmatched": 0,
+      "false_rejections": 0,
+      "missed": 0,
+      "false_rejection_rate": 0.0,
+      "miss_rate": null
+    }
+  },
+  "out_of_window": 49,
+  "missing_truth": 0,
+  "source": "cross-01-C3_P3",
+  "frames": 136,
+  "cloud_sha": "1bbfe2cb9c90224eb834ecd51f631fa0ee981c88f47ad7167c1cfa09d702d04d",
+  "version": {
+    "git": "c1b525695b26727523ed0b2b6bc82d0cad28a245",
+    "sources_sha256": "db8011ae7684bb8bd8d65a81c8609eeddfed74c6ba7d0898496300ae55869626"
+  },
+  "diagnostic_only": true
+}

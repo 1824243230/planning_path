@@ -1,0 +1,4 @@
+<launch>
+  <param name="/use_sim_time" value="true"/>
+  <test pkg="car_mpc" type="test_controller_exit.py" test-name="controller_exit" time-limit="65"/>
+</launch>

@@ -1,0 +1,318 @@
+{
+  "suite": "four",
+  "runs": 4,
+  "expected_runs": 4,
+  "complete": true,
+  "scenes": {
+    "blind": {
+      "groups": {
+        "C3_P3": {
+          "n": 1,
+          "arrivals": 1,
+          "collisions": 0,
+          "unknown_collision": 0,
+          "arrival_rate": 1.0,
+          "collision_rate": 0.0,
+          "time_p95_s": 16.407,
+          "success_s": [
+            16.407
+          ],
+          "failures": {},
+          "attempted": 140,
+          "constructed": 140,
+          "precheck": 140,
+          "postcheck": 140,
+          "safe": 115,
+          "unsafe": 0,
+          "false_rejections": 0,
+          "missed": 0,
+          "timeouts": 0,
+          "invalidations": 2,
+          "late_adoptions": 0,
+          "unexplored": 0,
+          "switches": 0,
+          "constructed_rate": 1.0,
+          "precheck_rate": 1.0,
+          "postcheck_rate": 1.0,
+          "false_rejection_rate": 0.0,
+          "miss_rate": null,
+          "plan_ms": {
+            "p50": 6.640862,
+            "p95": 21.145434,
+            "p99": 31.28525
+          },
+          "latency_ms": {
+            "p50": 189.9999999999995,
+            "p95": 219.0000000000012,
+            "p99": 251.9999999999989
+          },
+          "prediction_m": {
+            "p50": 3.0143754315166102,
+            "p95": 7.614089040471836,
+            "p99": 7.614089040471836
+          },
+          "length_m_mean": 7.8741749532590335,
+          "wait_s_mean": 0.38400000000000034,
+          "peak_steer_rad_mean": 0.41902103056242235,
+          "jerk_sq_integral_mean": 71240.70697987423,
+          "clearance_m_mean": 0.6789361564900793
+        }
+      },
+      "adversarial": false,
+      "functional_pass": true
+    },
+    "cross": {
+      "groups": {
+        "C3_P3": {
+          "n": 1,
+          "arrivals": 1,
+          "collisions": 0,
+          "unknown_collision": 0,
+          "arrival_rate": 1.0,
+          "collision_rate": 0.0,
+          "time_p95_s": 14.395,
+          "success_s": [
+            14.395
+          ],
+          "failures": {},
+          "attempted": 131,
+          "constructed": 131,
+          "precheck": 131,
+          "postcheck": 130,
+          "safe": 102,
+          "unsafe": 0,
+          "false_rejections": 1,
+          "missed": 0,
+          "timeouts": 0,
+          "invalidations": 3,
+          "late_adoptions": 0,
+          "unexplored": 0,
+          "switches": 0,
+          "constructed_rate": 1.0,
+          "precheck_rate": 1.0,
+          "postcheck_rate": 0.9923664122137404,
+          "false_rejection_rate": 0.00980392156862745,
+          "miss_rate": null,
+          "plan_ms": {
+            "p50": 5.880583,
+            "p95": 21.117937,
+            "p99": 27.293871
+          },
+          "latency_ms": {
+            "p50": 196.99999999999918,
+            "p95": 225.99999999999997,
+            "p99": 258.9999999999999
+          },
+          "prediction_m": {
+            "p50": 7.411222151879362,
+            "p95": 7.961860925038038,
+            "p99": 7.961860925038038
+          },
+          "length_m_mean": 7.839688616183153,
+          "wait_s_mean": 0.6030000000000013,
+          "peak_steer_rad_mean": 2.4781053766428534e-16,
+          "jerk_sq_integral_mean": 59467.46043609533,
+          "clearance_m_mean": 0.9422049999999996
+        }
+      },
+      "adversarial": false,
+      "functional_pass": true
+    },
+    "fork": {
+      "groups": {
+        "C3_P3": {
+          "n": 1,
+          "arrivals": 1,
+          "collisions": 0,
+          "unknown_collision": 0,
+          "arrival_rate": 1.0,
+          "collision_rate": 0.0,
+          "time_p95_s": 15.954999999999998,
+          "success_s": [
+            15.954999999999998
+          ],
+          "failures": {},
+          "attempted": 129,
+          "constructed": 129,
+          "precheck": 126,
+          "postcheck": 125,
+          "safe": 104,
+          "unsafe": 0,
+          "false_rejections": 4,
+          "missed": 0,
+          "timeouts": 0,
+          "invalidations": 2,
+          "late_adoptions": 0,
+          "unexplored": 0,
+          "switches": 1,
+          "constructed_rate": 1.0,
+          "precheck_rate": 0.9767441860465116,
+          "postcheck_rate": 0.9689922480620154,
+          "false_rejection_rate": 0.038461538461538464,
+          "miss_rate": null,
+          "plan_ms": {
+            "p50": 8.047534,
+            "p95": 26.314926,
+            "p99": 37.296901
+          },
+          "latency_ms": {
+            "p50": 195.99999999999972,
+            "p95": 211.00000000000028,
+            "p99": 233.00000000000054
+          },
+          "prediction_m": {
+            "p50": 1.380328536089056,
+            "p95": 7.615174945033416,
+            "p99": 7.752787864372646
+          },
+          "length_m_mean": 9.974092070483938,
+          "wait_s_mean": 0.361,
+          "peak_steer_rad_mean": 0.580222524541643,
+          "jerk_sq_integral_mean": 70389.49487532373,
+          "clearance_m_mean": 0.6663490464764047
+        }
+      },
+      "adversarial": false,
+      "functional_pass": true
+    },
+    "hold": {
+      "groups": {
+        "C3_P3": {
+          "n": 1,
+          "arrivals": 1,
+          "collisions": 0,
+          "unknown_collision": 0,
+          "arrival_rate": 1.0,
+          "collision_rate": 0.0,
+          "time_p95_s": 40.944,
+          "success_s": [
+            40.944
+          ],
+          "failures": {},
+          "attempted": 210,
+          "constructed": 210,
+          "precheck": 210,
+          "postcheck": 210,
+          "safe": 197,
+          "unsafe": 0,
+          "false_rejections": 0,
+          "missed": 0,
+          "timeouts": 0,
+          "invalidations": 55,
+          "late_adoptions": 0,
+          "unexplored": 0,
+          "switches": 1,
+          "constructed_rate": 1.0,
+          "precheck_rate": 1.0,
+          "postcheck_rate": 1.0,
+          "false_rejection_rate": 0.0,
+          "miss_rate": null,
+          "plan_ms": {
+            "p50": 5.00475,
+            "p95": 13.206068,
+            "p99": 23.262788
+          },
+          "latency_ms": {
+            "p50": 162.0000000000026,
+            "p95": 211.99999999999974,
+            "p99": 222.99999999999898
+          },
+          "prediction_m": {
+            "p50": 4.166676831736818,
+            "p95": 7.215022972436884,
+            "p99": 7.270978866919568
+          },
+          "length_m_mean": 7.889957894671991,
+          "wait_s_mean": 11.267000000000003,
+          "peak_steer_rad_mean": 1.4749942422326982e-15,
+          "jerk_sq_integral_mean": 117800.62730899197,
+          "clearance_m_mean": 0.5122049999999996
+        }
+      },
+      "adversarial": false,
+      "functional_pass": true
+    }
+  },
+  "hypotheses": [
+    "Compare C3 vs C1 false rejection at fixed P2 and missed collisions vs C2.",
+    "At fixed C3 on fork, P3 lowers all-run p95 vs P2 without fewer arrivals or more collisions."
+  ],
+  "outcomes": [
+    {
+      "id": "blind-01-C3_P3",
+      "scene": "blind",
+      "group": "C3_P3",
+      "seed": 1,
+      "complete": true,
+      "arrived": true,
+      "time_s": 16.407,
+      "collision": false,
+      "reason": "",
+      "clearance_m": 0.6789361564900793,
+      "first_contact_s": null,
+      "contacts": 0,
+      "behavior": true,
+      "late_adoptions": 0,
+      "budget_enforced": true,
+      "evaluation_end_s": 16.407,
+      "excluded_decisions": 1
+    },
+    {
+      "id": "cross-01-C3_P3",
+      "scene": "cross",
+      "group": "C3_P3",
+      "seed": 1,
+      "complete": true,
+      "arrived": true,
+      "time_s": 14.395,
+      "collision": false,
+      "reason": "",
+      "clearance_m": 0.9422049999999996,
+      "first_contact_s": null,
+      "contacts": 0,
+      "behavior": true,
+      "late_adoptions": 0,
+      "budget_enforced": true,
+      "evaluation_end_s": 14.395,
+      "excluded_decisions": 1
+    },
+    {
+      "id": "fork-01-C3_P3",
+      "scene": "fork",
+      "group": "C3_P3",
+      "seed": 1,
+      "complete": true,
+      "arrived": true,
+      "time_s": 15.954999999999998,
+      "collision": false,
+      "reason": "",
+      "clearance_m": 0.6663490464764047,
+      "first_contact_s": null,
+      "contacts": 0,
+      "behavior": true,
+      "late_adoptions": 0,
+      "budget_enforced": true,
+      "evaluation_end_s": 15.954999999999998,
+      "excluded_decisions": 1
+    },
+    {
+      "id": "hold-01-C3_P3",
+      "scene": "hold",
+      "group": "C3_P3",
+      "seed": 1,
+      "complete": true,
+      "arrived": true,
+      "time_s": 40.944,
+      "collision": false,
+      "reason": "",
+      "clearance_m": 0.5122049999999996,
+      "first_contact_s": null,
+      "contacts": 0,
+      "behavior": true,
+      "late_adoptions": 0,
+      "budget_enforced": true,
+      "evaluation_end_s": 40.944,
+      "excluded_decisions": 0
+    }
+  ]
+}

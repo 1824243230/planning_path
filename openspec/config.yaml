@@ -1,0 +1,18 @@
+context: |
+  TGH-Planner 面向未知二维环境中的非完整约束移动机器人。EGVG 提供多条拓扑不同的全局路径，
+  TGH 在局部规划中结合运动学约束与未知障碍物风险，优化 B 样条轨迹。
+
+  开发环境为 Ubuntu 20.04 和 ROS 1 Noetic。运行 ./run_dynamic.sh --build-only 使用 catkin_make
+  构建 src/ 下的 ROS 包，工作区位于 .catkin_ws/。
+  核心规划包使用 C++17、Eigen、PCL、OpenCV 和 NLopt，Python 脚本用于数据处理与分析。
+  各 ROS 包通过 package.xml 和 CMakeLists.txt 声明依赖与构建目标，头文件和实现通常分放在 include/ 和 src/。
+
+  src/planning/ 下的 plan_manage 负责协调重规划，plan_env 负责环境建模，path_searching 负责路径搜索，
+  dynavoro 负责全局拓扑引导，bspline 和 bspline_opt 负责轨迹表示与优化。
+  src/vehicle/ 提供车辆控制与运动学仿真，src/simulation/ 提供 Gazebo 场景、机器人模型与插件，
+  src/cmu/ 提供可选的 CMU 局部规划器。共享消息和服务位于 src/interfaces/，实验工具位于 src/tools/。
+
+  ./run_dynamic.sh 启动 plan_manage 的 dynamic_research.launch，使用 Gazebo 11 和 RViz。
+  经典 TGH 和 EGVG 仿真入口为 roslaunch plan_manage kino_replan.launch。
+  launch 文件通过参数和话题重映射连接各节点。README 中的 TGH 示例将 B_Spline_LocalPlanner 和 sim_pose
+  均设为 true，EGVG 示例将两者均设为 false。

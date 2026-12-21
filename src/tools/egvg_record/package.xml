@@ -1,0 +1,21 @@
+<package format="2">
+  <name>egvg_record</name>
+  <version>0.0.1</version>
+  <description>EGVG trajectory and runtime recorder</description>
+  <maintainer email="hongbiaz@cmu.edu">Hongbiao Zhu</maintainer>
+  <license>BSD</license>
+
+  <author>Hongbiao Zhu</author>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <depend>geometry_msgs</depend>
+  <depend>message_filters</depend>
+  <depend>nav_msgs</depend>
+  <depend>pcl_conversions</depend>
+  <depend>pcl_ros</depend>
+  <depend>roscpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf</depend>
+</package>

@@ -1,0 +1,57 @@
+# World coordinates in metres. Poses are [x, y, heading_degrees].
+start: [0, 0, 0]
+goal: [8, 0]
+offset: [20, 0]
+body: [0.458, 0.41559]   # Jackal URDF collision envelope, centered on base_link
+vehicle: {wheel_base: 0.5, max_vel: 2.0, max_acc: 1.5, max_steering_angel: 45.0, ddelta_max: 2.5}
+cutoff: 60
+budget_ms: 100
+threads: 1
+map: {map_size_x: 30.0, map_size_y: 30.0}
+sensor: {x: 0.2, rate_hz: 10, cloud: /jackal/velodyne/velodyne_points, noise_m: 0.05, drop_every: 4}
+bounds: {speed: 1.0, acceleration: 1.0, radius: 0.35, reaction_s: 0.20, brake: 1.2}
+seeds: [1, 20]
+hypotheses:
+  - Compare C3 vs C1 false rejection at fixed P2 and missed collisions vs C2.
+  - At fixed C3 on fork, P3 lowers all-run p95 vs P2 without fewer arrivals or more collisions.
+groups:
+  original: {}
+  prediction: {variant: prediction, corridor: C0, strategy: P1}
+  A: {variant: A, corridor: C0, strategy: P1}
+  C0_P2: {corridor: C0, strategy: P2}
+  C1_P2: {corridor: C1, strategy: P2}
+  C2_P2: {corridor: C2, strategy: P2}
+  C3_P2: {corridor: C3, strategy: P2}
+  C3_P1: {corridor: C3, strategy: P1}
+  C3_P3: {corridor: C3, strategy: P3}
+  no_retime: {corridor: C3, strategy: P3, time_optimization: false}
+  no_margin: {corridor: C3, strategy: P3, margin_weight: 0.0}
+# Walls [x,y,size_x,size_y]. Cubic motion knots [time,x,y]. No teleports.
+enclosure: [[4, 4.1, 14, 0.2], [4, -4.1, 14, 0.2], [-3, 0, 0.2, 8], [11, 0, 0.2, 8]]
+scenes:
+  static: {}
+  cross:
+    tracks: [&cross [[0, 4, -1.5], [6, 4, 1.5]]]
+  fork:
+    walls: [[4, 1.18, 1.5, 0.92], [4, -2.36, 1.5, 3.28]]
+    tracks: [[[0, 5.45, 0], [3, 4, 0], [48, 4, 0], [51, 5.45, 0], [54, 5.45, -1.45]]]
+  hold:
+    walls: [[4, 2.36, 1.5, 3.28], [4, -2.36, 1.5, 3.28]]
+    tracks: [[[0, 5.45, 0], [3, 4, 0], [9, 4, 0], [12, 5.45, 0], [15, 5.45, -1.45]]]
+  blind:
+    walls: [[2.45, -2.30, 0.2, 3.4]]
+    tracks: [*cross]
+  oncoming:
+    tracks: [[[0, 8, 0], [13, 0, 0]]]
+  slow:
+    tracks: [[[0, 2, 0], [20, 10, 0]]]
+  multiple:
+    tracks: [*cross, [[0, 6, 1.7], [8, 6, -1.7]]]
+  noise: {tracks: [*cross], disturbance: noise}
+  dropout: {tracks: [*cross], disturbance: dropout}
+  acceleration:
+    adversarial: true
+    tracks: [[[0, 4, -1.5], [2, 4, -1.5], [3.4, 4, 1.5]]]
+  unavoidable:
+    adversarial: true
+    tracks: [[[0, 1, 0], [1, 0, 0]]]

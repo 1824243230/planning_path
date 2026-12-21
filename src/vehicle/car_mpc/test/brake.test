@@ -1,0 +1,65 @@
+<launch>
+  <arg name="simulation" default="false"/>
+  <param name="/use_sim_time" value="true"/>
+  <node pkg="nodelet" type="nodelet" name="car_mpc" args="standalone car_mpc/Nodelet" required="true">
+    <rosparam ns="car_mpc">
+      dt: 0.03
+      wheel_base: 0.7
+      rho: 0.1
+      N: 30
+      rhoN: 3.0
+      v_max: 2.0
+      a_max: 1.5
+      delta_max: 35.5
+      ddelta_max: 2.5
+      verbose: false
+      Diff_Model: false
+    </rosparam>
+    <rosparam ns="research">
+      enabled: true
+      read_only: false
+      sim_pose: true
+      diff_model: false
+      wheel_base: 0.7
+      steering_deg: 35.5
+      max_vel: 2.0
+      max_acc: 1.5
+      ddelta_max: 2.5
+      brake_decel: 1.2
+      tracking_error: 0.1
+      odom_timeout_s: 0.1
+      control_timeout_s: 0.5
+    </rosparam>
+    <remap from="~odometry" to="/car_odom"/>
+    <remap from="~cmd" to="/car/cmd"/>
+  </node>
+  <node unless="$(arg simulation)" pkg="nodelet" type="nodelet" name="fault" args="standalone car_mpc/Nodelet" required="true">
+    <rosparam ns="car_mpc">
+      {dt: 0.03, wheel_base: 0.7, rho: 0.1, N: 30, rhoN: 3.0, v_max: 0.5,
+       a_max: 1.5, delta_max: 35.5, ddelta_max: 2.5, verbose: false, Diff_Model: false}
+    </rosparam>
+    <rosparam ns="research">
+      {enabled: true, read_only: false, sim_pose: true, diff_model: false,
+       wheel_base: 0.7, steering_deg: 35.5, max_vel: 0.5, max_acc: 1.5, ddelta_max: 2.5,
+       brake_decel: 1.2, tracking_error: 0.1, odom_timeout_s: 0.1, control_timeout_s: 0.5}
+    </rosparam>
+    <remap from="~odometry" to="/car_odom"/>
+    <remap from="/planning/bspline" to="/fault/plan"/>
+    <remap from="/tgh_research/active" to="/fault/active"/>
+    <remap from="/tgh_research/control" to="/fault/control"/>
+  </node>
+  <group if="$(arg simulation)">
+    <node pkg="nodelet" type="nodelet" name="car_simulator" args="standalone car_simulator/Nodelet" required="true">
+      <rosparam ns="simulator">
+        {init_state_x: 0.0, init_state_y: 0.0, init_state_z: 0.1, phi: 0.0, wheel_base: 0.7,
+         Diff_Model: false, odom_name: /car_odom, offset_gazebo_world_x: 20.0,
+         offset_gazebo_world_y: 0.0, offset_gazebo_world_z: 0.0}
+      </rosparam>
+      <param name="rate/odom" value="200.0"/>
+      <remap from="~odom_test" to="/car_odom"/>
+      <remap from="~cmd" to="/car/cmd"/>
+    </node>
+    <test pkg="car_mpc" type="test_brake_sim.py" test-name="brake_sim" time-limit="45"/>
+  </group>
+  <test unless="$(arg simulation)" pkg="car_mpc" type="test_control" test-name="control" time-limit="60"/>
+</launch>

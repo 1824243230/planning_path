@@ -1,0 +1,5 @@
+<launch>
+  <test pkg="dynavoro" type="test_trial_plan" test-name="trial_plan" time-limit="15">
+    <param name="research/enabled" value="true" />
+  </test>
+</launch>

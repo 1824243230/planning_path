@@ -1,0 +1,6 @@
+<launch>
+  <arg name="output_file" default="gazebo_traj_real.txt"/>
+  <node name="gazebo_simulator" pkg="gazebo_simulator" type="record_gazebo_data" output="screen">
+    <param name="output_file" value="$(arg output_file)"/>
+  </node>
+</launch>

@@ -1,0 +1,25 @@
+<launch>
+  <param name="/use_sim_time" value="true"/>
+  <arg name="prefix" default="$(optenv ROS_HOME /tmp)/$(anon display)"/>
+  <node pkg="plan_manage" type="traj_server" name="display" ns="empty" required="true">
+    <param name="research/enabled" value="true"/>
+    <param name="research/record_prefix" value="$(arg prefix)_empty"/>
+    <remap from="/planning/traj_record" to="/empty/record"/>
+    <remap from="/tgh_research/invalidate_through" to="/empty/revoke"/>
+  </node>
+  <node pkg="plan_manage" type="traj_server" name="display" ns="previous" required="true">
+    <param name="research/enabled" value="true"/>
+    <param name="research/record_prefix" value="$(arg prefix)_previous"/>
+    <remap from="/planning/traj_record" to="/previous/record"/>
+    <remap from="/tgh_research/invalidate_through" to="/previous/revoke"/>
+  </node>
+  <node pkg="plan_manage" type="traj_server" name="display" ns="revoked" required="true">
+    <param name="research/enabled" value="true"/>
+    <param name="research/record_prefix" value="$(arg prefix)_revoked"/>
+    <remap from="/planning/traj_record" to="/revoked/record"/>
+    <remap from="/tgh_research/invalidate_through" to="/revoked/revoke"/>
+  </node>
+  <test pkg="plan_manage" type="test_display.py" test-name="display_handover" time-limit="30">
+    <param name="prefix" value="$(arg prefix)"/>
+  </test>
+</launch>

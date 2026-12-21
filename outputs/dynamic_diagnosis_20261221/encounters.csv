@@ -1,0 +1,9 @@
+batch,trial,complete,isolated,arrived,reason,clearance_m,time_s,first_contact_s,path_length_m,first_fault_s,trigger,committed,activated,max_abs_accel,max_speed,warning_frames,status,witness_s,arc_upper_m,distance_upper_m,contact_radius_m,margin_m
+encounter,oncoming-01-C3_P3,True,True,True,,1.3955410734654206,10.963000000000001,,9.430947587744779,,,60,58,1.5,1.7173224109081748,0,,,,,,
+encounter,oncoming-02-C3_P3,True,True,True,,1.4947657428083763,13.961,,9.327800507598464,,,67,65,1.5,1.372057256143385,0,,,,,,
+encounter,unavoidable-01-C3_P3,True,True,False,COLLISION,-0.557795,60,0.4565054936409001,0.0,0.301,clearance,0,0,0.0,0.0,0,proven,0.7120000000000002,0.38341874999999986,0.21244248489766362,0.557795,0.34535251510233644
+encounter,unavoidable-02-C3_P3,True,True,False,COLLISION,-0.557795,60,0.9254882583618165,0.0,0.771,clearance,1,0,0.0,0.0,0,proven,0.9660000000000002,0.702768,0.5163680154269414,0.557795,0.0414269845730586
+encounter-final,oncoming-01-C3_P3,True,True,True,,1.4286424581433856,11.621,,9.337842850872565,,,60,59,1.5,1.8103758700862156,0,,,,,,
+encounter-final,oncoming-02-C3_P3,True,True,True,,1.4880119993750767,13.295,,9.35546664685966,,,72,68,1.5,1.4324822963405048,0,,,,,,
+encounter-final,unavoidable-01-C3_P3,True,True,False,COLLISION,-0.557795,60,0.47043839859962455,0.0,0.255,dynamic,0,0,0.0,0.0,0,proven,0.7240000000000002,0.39530699999999996,0.22703732786923939,0.557795,0.3307576721307607
+encounter-final,unavoidable-02-C3_P3,True,True,False,COLLISION,-0.557795,60,0.9286681568622592,0.0,0.789,clearance,0,0,0.0,0.0,1,proven,0.9730000000000003,0.7100467500000005,0.5098059665915046,0.557795,0.047989033408495474

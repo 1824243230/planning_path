@@ -1,0 +1,35 @@
+<launch>
+  <arg name="FilePath" default="./"/>
+  <!-- Simulation or clocked replay only. No real-vehicle launch includes this file. -->
+  <arg name="research_enabled" value="true"/>
+  <arg name="research_config" default="$(find plan_manage)/config/dynamic_research.yaml"/>
+  <arg name="read_only" default="false"/>
+  <arg name="headless" default="true"/>
+  <arg name="map_size_x" default="100.0"/>
+  <arg name="map_size_y" default="100.0"/>
+  <arg name="gazebo_launch" default=""/>
+  <arg name="world_name" default="$(eval '' if read_only else find('gazebo_simulator') + '/world/scene_6.world')"/>
+  <arg name="cloud_topic" default="/jackal/velodyne/velodyne_points"/>
+  <arg name="guard_log" default=""/>
+  <arg name="B_Spline_LocalPlanner" default="true"/>
+  <arg name="sim_pose" default="true"/>
+  <arg name="Diff_Model" default="false"/>
+  <arg name="perception_data_type" default="2"/>
+  <!-- Start inside the open entrance of scene_6, facing along the aisle. -->
+  <arg name="init_x" default="-21.25"/>
+  <arg name="init_y" default="0.0"/>
+  <arg name="init_phi" default="0.0"/>
+  <arg name="wheel_base" default="0.5"/>
+  <arg name="max_steering_angel" default="45.0"/>
+  <arg name="max_vel" default="2.0"/>
+  <arg name="max_acc" default="1.5"/>
+  <arg name="ddelta_max" default="2.5"/>
+  <arg name="corridor" default="C3"/>
+  <arg name="strategy" default="P3"/>
+  <arg name="variant" default="standard"/>
+  <arg name="budget_ms" default="100.0"/>
+  <arg name="time_optimization" default="true"/>
+  <arg name="margin_weight" default="1.0"/>
+
+  <include file="$(find plan_manage)/launch/kino_replan.launch" pass_all_args="true"/>
+</launch>

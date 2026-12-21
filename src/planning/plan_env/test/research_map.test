@@ -1,0 +1,25 @@
+<launch>
+  <test pkg="plan_env" type="test_research_map" test-name="research_map" time-limit="45">
+    <rosparam>
+      research:
+        enabled: true
+        confirmation: 3
+        obstacle_speed: 1.2
+        obstacle_accel: 1.0
+        lost_after: 1.0
+      sdf_map:
+        frame_id: world
+        lidar_link: lidar
+        perception_data_type: 2
+        need_map_2D: true
+        resolution: 0.1
+        map_size_x: 16.0
+        map_size_y: 12.0
+        map_size_z: 2.0
+        max_ray_length: 5.0
+        min_ray_length: 0.1
+        obstacles_inflation: 0.099
+        skip_pixel: 2
+    </rosparam>
+  </test>
+</launch>

@@ -1,0 +1,12 @@
+<launch>
+  <arg name="emit" default="false"/>
+  <include file="$(find plan_manage)/launch/dynamic_research.launch">
+    <arg name="read_only" value="true"/>
+  </include>
+  <!-- The second fixture exercises the output side on an isolated master,
+       with no control, display or simulator process consuming the trajectory. -->
+  <param if="$(arg emit)" name="fast_planner_node/research/read_only" type="bool" value="false"/>
+  <test pkg="plan_manage" type="test_replay.py" test-name="research_replay_$(arg emit)" time-limit="50">
+    <param name="emit" type="bool" value="$(arg emit)"/>
+  </test>
+</launch>

@@ -1,0 +1,90 @@
+<launch>
+  <!-- A private rostest master, no vehicle or simulator. Sensor and base
+       frames coincide so the planner's TF queries use the identity. -->
+  <test pkg="plan_manage" type="test_legacy" test-name="legacy" time-limit="90">
+    <rosparam>
+      fsm: {flight_type: 1, thresh_replan: 2.0, thresh_no_replan: 2.0}
+      sdf_map:
+        frame_id: base_link
+        lidar_link: base_link
+        perception_data_type: 2
+        need_map_2D: true
+        resolution: 0.1
+        map_size_x: 20.0
+        map_size_y: 8.0
+        map_size_z: 2.0
+        max_ray_length: 7.0
+        min_ray_length: 0.1
+        obstacles_inflation: 0.099
+        skip_pixel: 2
+      manager:
+        dynamic_environment: 0
+        only2D: true
+        use_kinodynamic_path: true
+        use_optimization: true
+        use_topo_path: true
+        max_vel: 1.0
+        max_acc: 1.0
+        control_points_distance: 0.12
+      search_2D:
+        max_tau: 0.4
+        init_max_tau: 0.4
+        max_vel: 1.0
+        max_acc: 1.0
+        w_time: 10.0
+        horizon: 7.0
+        lambda_heu: 1.05
+        resolution_astar: 0.1
+        time_resolution: 0.8
+        allocate_num: 2000
+        check_num: 5
+        obs_dis: 0.2
+        steering_angle: 35
+        steering_angle_discrete_num: 3
+        wheel_base: 0.7
+        shot_distance: 6.0
+        show_search_tree: true
+      JPS: {resolution: 0.1, lambda_heu: 1.0, allocate_num: 1000}
+      astar_2D: {lambda_heu: 1.1, margin: 0.2, allocate_num: 1000}
+      topo_prm:
+        clearance: 0.2
+        clearance_line: 0.2
+        ratio_to_short: 15.0
+        max_raw_path: 20
+        max_raw_path2: 10
+        max_sample_num: 100
+        short_cut_num: 1
+        reserve_num: 6
+        parallel_shortcut: false
+      optimization:
+        lambda1: 5.0
+        lambda2: 8.0
+        lambda3: 0.002
+        lambda4: 0.01
+        lambda6: 0.20
+        lambda7: 500.0
+        lambda8: 0.05
+        lambda9: 0.5
+        lambda10: 5.0
+        w_ctrl_in_perception: 0.05
+        dist0: 0.3
+        max_vel: 1.0
+        max_acc: 1.0
+        dlmin: 0.05
+        wnl: 0.4
+        phi_min: 0.25
+        algorithm1: 15
+        algorithm2: 11
+        max_iteration_num1: 5
+        max_iteration_num2: 100
+        max_iteration_num3: 100
+        max_iteration_num4: 100
+        max_iteration_num5: 100
+        max_iteration_time1: 0.05
+        max_iteration_time2: 0.05
+        max_iteration_time3: 0.05
+        max_iteration_time4: 0.05
+        order: 3
+    </rosparam>
+  </test>
+</launch>

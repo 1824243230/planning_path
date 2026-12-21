@@ -1,0 +1,49 @@
+{
+  "matched": 171,
+  "safe": 125,
+  "unsafe": 0,
+  "groups": {
+    "C0_P2": {
+      "attempted": 171,
+      "unmatched": 0,
+      "false_rejections": 0,
+      "missed": 0,
+      "false_rejection_rate": 0.0,
+      "miss_rate": null
+    },
+    "C1_P2": {
+      "attempted": 171,
+      "unmatched": 0,
+      "false_rejections": 0,
+      "missed": 0,
+      "false_rejection_rate": 0.0,
+      "miss_rate": null
+    },
+    "C2_P2": {
+      "attempted": 171,
+      "unmatched": 0,
+      "false_rejections": 4,
+      "missed": 0,
+      "false_rejection_rate": 0.032,
+      "miss_rate": null
+    },
+    "C3_P2": {
+      "attempted": 171,
+      "unmatched": 0,
+      "false_rejections": 0,
+      "missed": 0,
+      "false_rejection_rate": 0.0,
+      "miss_rate": null
+    }
+  },
+  "out_of_window": 46,
+  "missing_truth": 0,
+  "source": "cross-01-C3_P3",
+  "frames": 144,
+  "cloud_sha": "f29e6e87a133a1ff221da1beeb905adf75302e3e3da1f155b8aa09825d81bfdd",
+  "version": {
+    "git": "c1b525695b26727523ed0b2b6bc82d0cad28a245",
+    "sources_sha256": "c15b72ae9db709a38fe9a85ce30e2e8c57636ec59581b493a0e170e52395a68f"
+  },
+  "diagnostic_only": true
+}

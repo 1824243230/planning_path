@@ -1,0 +1,49 @@
+<launch>
+
+  <!-- <node name="rviz" pkg="rviz" type="rviz" args="-d $(find car_simulator)/config/rviz_sim.rviz">
+  </node> -->
+  <arg name="wheel_base_"/>  
+  <arg name="max_steering_angel_"/>  
+  <arg name="max_vel"/>
+  <arg name="max_acc"/>
+  <arg name="research_enabled" default="false"/>
+  <arg name="headless" default="false"/>
+  <arg name="startup_cloud" default=""/>
+  <arg name="guard_log" default=""/>
+  <arg name="ddelta_max" default="2.5"/>
+  <arg name="car_cmd" value="/car/cmd"/>
+  <arg name="car_cmd_ros" value="/cmd_vel"/>
+  <arg name="odometry_topic"/>
+  <arg name="Diff_Model" default="false"/>
+
+  <!-- <node pkg="nodelet" type="nodelet" name="manager" args="manager" output="screen">
+    <param name="num_worker_threads" value="6"/>
+  </node> -->
+
+  <node pkg="nodelet" type="nodelet" name="car_mpc" args="standalone car_mpc/Nodelet" output="screen" respawn="false" launch-prefix="$(eval '' if headless else 'xterm -e')">
+    <param name="research/enabled" value="$(arg research_enabled)" type="bool"/>
+    <param name="car_mpc/dt" value="0.03" type="double"/>
+    <param name="car_mpc/wheel_base" value="$(arg wheel_base_)" type="double"/>
+    <!-- <param name="car_mpc/desired_v" value="1.5" type="double"/>  -->
+    <param name="car_mpc/rho" value="0.1" type="double"/>
+    <param name="car_mpc/N" value="50" type="int"/>
+    <param name="car_mpc/rhoN" value="3.0" type="double"/>
+    <param name="car_mpc/v_max" value="$(arg max_vel)" type="double"/>
+    <param name="car_mpc/a_max" value="$(arg max_acc)" type="double"/>
+    <param name="car_mpc/delta_max"  value="$(arg max_steering_angel_)" type="double"/>
+    <param name="car_mpc/ddelta_max" value="$(arg ddelta_max)" type="double"/>
+    <param name="car_mpc/verbose" value="false" type="bool"/>
+    <param name="car_mpc/Diff_Model" value="$(arg Diff_Model)" type ="bool"/>
+
+    <remap from="~odometry"   to="$(arg odometry_topic)"/> 
+    <remap from="~cmd"  to="$(arg car_cmd)"/>
+    <remap from="~cmd_ros" to="$(arg car_cmd_ros)"/>
+  </node>
+
+  <node if="$(arg research_enabled)" pkg="car_mpc" type="research_guard.py"
+        name="research_guard" output="screen" required="true">
+    <param name="startup_cloud" type="str" value="$(arg startup_cloud)"/>
+    <param name="guard_log" type="str" value="$(arg guard_log)"/>
+    <remap from="/car_odom" to="$(arg odometry_topic)"/>
+  </node>
+</launch>

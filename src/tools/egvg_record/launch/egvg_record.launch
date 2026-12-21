@@ -1,0 +1,7 @@
+<launch>
+  <arg name="FilePath" default="./"/>
+  <node pkg="egvg_record" type="egvg_record" name="egvg_record" output="screen">
+    <param name="FilePath" value="$(arg FilePath)" type="string"/>
+  </node>
+
+</launch>

@@ -1,0 +1,106 @@
+{
+  "start": [
+    0,
+    0,
+    0
+  ],
+  "goal": [
+    8,
+    0
+  ],
+  "offset": [
+    20,
+    0
+  ],
+  "body": [
+    0.458,
+    0.41559
+  ],
+  "vehicle": {
+    "wheel_base": 0.5,
+    "max_vel": 2.0,
+    "max_acc": 1.5,
+    "max_steering_angel": 45.0,
+    "ddelta_max": 2.5
+  },
+  "cutoff": 60,
+  "budget_ms": 100,
+  "threads": 1,
+  "map": {
+    "map_size_x": 30.0,
+    "map_size_y": 30.0
+  },
+  "sensor": {
+    "x": 0.2,
+    "rate_hz": 10,
+    "cloud": "/jackal/velodyne/velodyne_points",
+    "noise_m": 0.05,
+    "drop_every": 4
+  },
+  "bounds": {
+    "speed": 1.0,
+    "acceleration": 1.0,
+    "radius": 0.35,
+    "reaction_s": 0.2,
+    "brake": 1.2
+  },
+  "hypotheses": [
+    "Compare C3 vs C1 false rejection at fixed P2 and missed collisions vs C2.",
+    "At fixed C3 on fork, P3 lowers all-run p95 vs P2 without fewer arrivals or more collisions."
+  ],
+  "scene": "unavoidable",
+  "seed": 1,
+  "adversarial": true,
+  "disturbance": "",
+  "actors": [
+    {
+      "radius": 0.35,
+      "knots": [
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          1,
+          0,
+          0
+        ]
+      ]
+    }
+  ],
+  "walls": [
+    [
+      4,
+      4.1,
+      14,
+      0.2
+    ],
+    [
+      4,
+      -4.1,
+      14,
+      0.2
+    ],
+    [
+      -3,
+      0,
+      0.2,
+      8
+    ],
+    [
+      11,
+      0,
+      0.2,
+      8
+    ]
+  ],
+  "protocol": "b633becd91e69f3b3be5417709ca912255a6b60eedf272c5f345ecd19848f7aa",
+  "group": "C3_P3",
+  "mode": {
+    "corridor": "C3",
+    "strategy": "P3"
+  },
+  "budget_enforced": true,
+  "id": "unavoidable-01-C3_P3"
+}
