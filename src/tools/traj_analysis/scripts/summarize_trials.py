@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from score_trial import score, settings_match
+from score_trial import LATENCY_STAGES, score, settings_match
 
 
 def quantile(values, p):
@@ -70,7 +70,7 @@ def aggregate(rows, cap):
         out[key + '_rate'] = ratio(out[key], out['attempted'])
     out['false_rejection_rate'] = ratio(out['false_rejections'], out['safe'])
     out['miss_rate'] = ratio(out['missed'], out['unsafe'])
-    for key in ('plan_ms', 'latency_ms', 'prediction_m'):
+    for key in ('plan_ms', 'latency_ms', 'prediction_m', *LATENCY_STAGES):
         values = [value for r in rows for value in r.get(key, [])]
         out[key] = {f'p{p}': quantile(values, p / 100) for p in (50, 95, 99)}
     for key in ('length_m', 'wait_s', 'peak_steer_rad', 'jerk_sq_integral', 'clearance_m'):

@@ -340,6 +340,36 @@ TEST(Corridor, new_shadow_replaces_historical_free_portals) {
   EXPECT_FALSE(o.check({Vec(1.3,0)},10,10,C0));
 }
 
+TEST(Corridor, current_scan_preserves_frontiers_and_distant_obstacles) {
+  Scene s{1,10,{16,11,1.,Vec::Zero(),std::vector<char>(176,0)},{}};
+  auto& g=s.grid;
+  g.current_scan=true;
+  for(int x=0;x<g.nx;++x)g.beam_samples.push_back(g.center(x,5));
+  g.cells[15]=1;
+  g.cells.back()=100;
+  Limits b;
+  b.ego=.01;b.extra=b.hidden_radius=0;
+  Occupancy field(s,b);
+  // A single row has fresh evidence. Both adjacent rows can emit fronts.
+  for(double dy:{-.25,.25}) {
+    const Vec p(8.5,5.5+dy);
+    EXPECT_TRUE(field.check({p},10,10.2,C3));
+    EXPECT_FALSE(field.check({p},10,10.3,C3));
+    EXPECT_EQ("unknown",field.reason);
+    EXPECT_EQ(dy<0?5.:6.,field.conflict_cell.y());
+  }
+  // Historical free cells are unknown. Preserve even the last occupied
+  // cell on the outer rows, including a nonstandard positive grid value.
+  for(int y:{0,10}) {
+    EXPECT_FALSE(field.check({g.center(0,y)},10,10,C0));
+    EXPECT_EQ("unknown",field.reason);
+    EXPECT_FALSE(field.check({g.center(15,y)},10,10,C0));
+    EXPECT_EQ("clearance",field.reason);
+  }
+  g.current_scan=false;
+  EXPECT_TRUE(Occupancy(s,b).check({g.center(0,0)},10,10,C0));
+}
+
 TEST(Corridor, partial_turn_behind_observed_wall) {
   auto s=openRoad();
   for(int x=110;x<200;x++)for(int y:{99,100})s.grid.cells[y*200+x]=-1;

@@ -126,7 +126,8 @@ bool sameProfile(const Profile& a,const Profile& b) {
 }  // namespace
 
 std::vector<Profile> windows(bool adaptive,double speed,double limit,int count,double grid,double max_delay,
-                             const Propagate& propagate,const Passage& pass,double local_limit) {
+                             const Propagate& propagate,const Passage& pass,double local_limit,
+                             const std::function<bool()>& extend_wait) {
   std::vector<Profile> out;
   auto attempt=[&](double delay,double cap,bool continuing=false) {
     Profile p=propagate(delay,cap);
@@ -152,8 +153,11 @@ std::vector<Profile> windows(bool adaptive,double speed,double limit,int count,d
   // Intersect free intervals with attainable arrivals using complete sampled
   // speed profiles. Keep one representative per connected delay window.
   if(speed==0) {
-    for(int i=1;i*grid<=max_delay+1e-8 && int(out.size())<count;++i)
+    for(int i=1;i*grid<=max_delay+1e-8 && int(out.size())<count;++i) {
+      // Every later departure includes the same stationary prefix.
+      if(extend_wait && !extend_wait())break;
       previous=attempt(i*grid,fastest,previous);
+    }
   }
   return out;
 }

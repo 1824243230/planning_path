@@ -81,6 +81,10 @@ target_link_libraries(traj_server ${catkin_LIBRARIES})
 add_dependencies(traj_server ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 
 if(CATKIN_ENABLE_TESTING)
+  # Keep timing runs separate from correctness tests and normal builds.
+  add_executable(benchmark_planning EXCLUDE_FROM_ALL test/benchmark_planning.cpp
+    src/local_guide.cpp src/research_planner.cpp src/passage_windows.cpp)
+  target_link_libraries(benchmark_planning ${catkin_LIBRARIES})
   catkin_add_nosetests(test/test_build.py)
   find_package(rostest REQUIRED)
   include(test/legacy.cmake)

@@ -183,7 +183,7 @@ void TopologyPRM::findVoroPaths(Eigen::Vector3d start, Eigen::Vector3d end,
                                 vector<vector<Eigen::Vector3d>>& select_paths)
 {
   ros::Time t1, t2;
-  double voro_plan_time, short_time, prune_time, select_time, preprocess_time;
+  double voro_plan_time, prune_time, select_time, preprocess_time;
   /* ---------- create the topo graph ---------- */
   t1 = ros::Time::now();
   start.z() = ground_height_;
@@ -243,9 +243,9 @@ void TopologyPRM::findVoroPaths(Eigen::Vector3d start, Eigen::Vector3d end,
   // select_paths = selectShortPaths(filtered_paths, 1);
 
   select_time = (ros::Time::now() - t1).toSec();
-  double total_time = preprocess_time + voro_plan_time + short_time + prune_time + select_time;
+  double total_time = preprocess_time + voro_plan_time + prune_time + select_time;
   std::cout << "\n[Topo]: total time: " << total_time << ", preprocess: " << preprocess_time 
-            << ", voro: " << voro_plan_time << ", short: " << short_time << ", prune: " << prune_time
+            << ", voro: " << voro_plan_time << ", prune: " << prune_time
             << ", select: " << select_time << std::endl;
   std::cout << "path_size_in_container_before: " << path_size_in_container_before 
             << ", path_size_by_voro: " << path_size_by_voro 

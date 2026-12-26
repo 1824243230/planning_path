@@ -41,6 +41,11 @@ class ClosedLoop(unittest.TestCase):
                 self.assertTrue(row['arrived'], row['reason'])
                 self.assertTrue(row['behavior'])
                 self.assertTrue(row['latency_ms'])
+                for key in ('observation_to_decision_ms', 'decision_to_start_ms', 'start_to_active_ms',
+                            'input_to_launch_ms', 'launch_to_decision_ms', 'input_to_active_ms'):
+                    self.assertEqual(len(row[key]), len(row['latency_ms']), key)
+                for source, latest in zip(row['input_to_active_ms'], row['latency_ms']):
+                    self.assertGreaterEqual(source, latest)
                 self.assertTrue(report['scenes'][scene]['functional_pass'])
         self.assertEqual(proc.returncode, 0, str(folder))
 

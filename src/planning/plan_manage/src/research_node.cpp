@@ -40,9 +40,10 @@ Config config(const ros::NodeHandle& nh) {
   return c;
 }
 
-struct Round {Job job;Deadline began;std::future<Result> result;bool expired=false;};
+struct Round {Job job;Deadline began;double launch;std::future<Result> result;bool expired=false;};
 
 class Research {
+  static constexpr double tick_period=.005, result_period=.001;
  public:
   explicit Research(ros::NodeHandle& nh):cfg(config(nh)),map(nh),odom(nh),
       confirmation(nh.param("research/confirmation",3)) {
@@ -54,7 +55,7 @@ class Research {
       guide=nh.advertise<nav_msgs::Path>("/TopoPlan/guide_path",5);
     }
     goal_sub=nh.subscribe("/waypoint_generator/waypoints",1,&Research::waypoint,this);
-    timer=nh.createWallTimer(ros::WallDuration(.005),&Research::tick,this);
+    timer=nh.createWallTimer(ros::WallDuration(tick_period),&Research::tick,this);
   }
  private:
   Config cfg;
@@ -80,11 +81,10 @@ class Research {
   uint64_t planned_version=0;
   bool braking=false;
   double brake_by=0;
-  double short_stop_until=0;
+  HandoverTiming handover;
 
   void revoke() {
     ++epoch;
-    short_stop_until=0;
     if(active || pending) {
       braking=true;stopped=0;
       if(brake_by==0)brake_by=now()+cfg.reaction;
@@ -141,6 +141,12 @@ class Research {
     data["tick_gap_ms"]=tick_gap_ms;
     data["tick_queue_wall_ms"]=tick_queue_wall_ms;
     data["committed"]=r.committed;
+    if(r.committed && round) {
+      // observation_stamp is the commit-time recheck. Keep the original
+      // solver input distinct when another scan arrived during the solve.
+      data["input_stamp"]=round->job.scene->stamp;
+      data["launch_stamp"]=round->launch;
+    }
     if(stop) {
       data["stop_reason"]=stop->reason;
       data["stop_blocker"]=stop->blocker;
@@ -229,12 +235,6 @@ class Research {
     previous.swap(next.route);
     if(cfg.read_only)return;
     pending.swap(next.execution);
-    // A short, certified stop has little overlap with the next scan.
-    // Retain this hint for one grid interval beyond natural expiry only.
-    const double duration=pending->spline.knots[pending->spline.points.size()]-
-                          pending->spline.knots[3];
-    short_stop_until=duration<=cfg.reaction+cfg.grid+1e-8 ?
-                     pending->start+duration+cfg.grid : 0.;
     id=next.message.traj_id;
     spline.publish(next.message);
     guide.publish(next.path);
@@ -342,17 +342,10 @@ class Research {
   void launch(const Snapshot& scene,double time) {
     Round item;
     item.began=Clock::now();
+    item.launch=time;
     auto& j=item.job;
     j.epoch=epoch;j.scene=scene;j.config=cfg;
-    // Choose the handover BEFORE predicting the state and solving. When
-    // rolling through a short visibility window, reserve half a grid step
-    // for a fresh-scan solve. Keep both the command and timing margins.
-    // A missed handover cannot be retimed or accepted on a later tick.
-    double lead=cfg.budget*.001;
-    if(cfg.variant=="standard" && cfg.strategy!=1 && time<short_stop_until &&
-       time-scene->stamp<=.5*cfg.grid && std::abs(car.speed)<=cfg.brake*cfg.reaction)
-      lead=std::min(lead,std::max(.5*cfg.grid,cfg.reserve*.001));
-    j.start=ahead(time+lead+cfg.bounds.timing+.01);
+    j.start=ahead(time+handover.lead(cfg));
     j.previous=previous?previous->branch:0;
     j.deadline=item.began+std::chrono::microseconds(long((cfg.budget-cfg.reserve)*1000));
     const Vec a=j.start.p,b=*goal;
@@ -390,6 +383,10 @@ class Research {
                   previous && previous->branch==route.branch ? previous->turn : 0);
     item.result=std::async(std::launch::async,plan,j);
     round.emplace(std::move(item));
+    // Avoid rounding short solves up to a full idle tick. Poll faster only
+    // while a result can still be used. Planning and monitoring keep their
+    // own scene/time gates and the original handover deadline.
+    timer.setPeriod(ros::WallDuration(result_period),false);
   }
   void finish(const Snapshot& latest) {
     auto& item=*round;
@@ -422,12 +419,12 @@ class Research {
     const double at=now();
     const bool current=latest && at>=t && latest->stamp<=at && at-latest->stamp<=cfg.age;
     const double elapsed=ms(item.began);
-    if(!(elapsed>=0 && elapsed<=cfg.budget && at+cfg.bounds.timing+.01<=j.start.time+1e-9)) {
-      short_stop_until=0;
+    if(!(elapsed>=0 && elapsed<=cfg.budget && handover.inTime(cfg,at,j.start.time))) {
       out.timeout=true;out.reason="deadline";ok=false;
     } else if(!current || !fresh(at)) {
       out.reason=current?"stale-odometry":"stale-scene";ok=false;
     }
+    handover.completed(cfg,at-item.launch,out.timeout);
     if(ok) {
       const Candidate& v=*winner;
       if(waiting && (active || pending))revoke();
@@ -446,6 +443,7 @@ class Research {
     tick_queue_wall_ms=1000*(event.current_real-event.current_expired).toSec();
     if(time<clock) {
       revoke();map.resetResearch();goal.reset();previous.reset();stopped=0;car.time=0;
+      handover={};
       clearance_needed=0;
       next_check=next_plan=0;
     }
@@ -453,7 +451,8 @@ class Research {
     if(!goal && !round)return;
     auto scene=map.snapshot(time,cfg.age);
     if(clearance_needed && (!scene || !fresh(time)))clearance_needed=confirmation;
-    if(goal && (time>=next_check || (scene && scene->version!=checked_version))) {
+    if(goal && (time>=next_check || (pending && time>=pending->start) ||
+                (scene && scene->version!=checked_version))) {
       next_check=time+Config::monitor_period;checked_version=scene?scene->version:0;
       monitor(scene,time);
     }
@@ -469,16 +468,19 @@ class Research {
     }
     if(round) {
       const bool ready=round->result.wait_for(std::chrono::milliseconds(0))==std::future_status::ready;
+      const bool overdue=!ready && ms(round->began)>cfg.budget;
+      if(!round->expired && (ready || overdue))
+        timer.setPeriod(ros::WallDuration(tick_period),false);
       if(ready) {
         if(round->expired)round.reset();
         else finish(scene);
-      } else if(ms(round->began)>cfg.budget) {
+      } else if(overdue) {
         // Destroying an unfinished std::async future can block the ROS
         // callback. Invalidate the result now and drain it only when ready.
         // Never spawn another worker while the old worker still owns CPU.
         const bool first=!round->expired;
         round->expired=true;
-        short_stop_until=0;
+        if(first)handover.completed(cfg,time-round->launch,true);
         if(goal && (first || time>=next_plan)) {
           next_plan=time+.05;
           Result out;out.reason="worker-deadline";out.timeout=true;
@@ -508,9 +510,8 @@ class Research {
     // Only defer a new solve. Monitoring, expiry and the independent
     // braking response above are never gated on the next frame.
     if(active && active->awaitObservation(cfg,time-scene->stamp))return;
-    // Plan once on each new sensor frame. Rechecking on the 50 ms guard
-    // timer is independent and never resets observation age.
-    if(scene->version==planned_version && !active && !cfg.read_only)return;
+    if(scene->version==planned_version && !cfg.read_only &&
+       (!active || active->canWaitForScan(cfg,time,scene->stamp,handover.lead(cfg))))return;
     planned_version=scene->version;
     next_plan=time+(cfg.read_only?.1:.05);
     launch(scene,time);

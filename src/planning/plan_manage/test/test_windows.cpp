@@ -46,6 +46,22 @@ TEST(Windows, continuous_profile) {
     return a.p.x()==0 ? b.time>3 : a.time<3;
   }).empty());
 }
+
+TEST(Windows, stop_extending_wait_at_the_first_unsafe_stationary_interval) {
+  int checked=0;
+  std::vector<double> departures;
+  auto rollout=[&](double delay,double cap) {
+    departures.push_back(delay);
+    return sample(delay,cap);
+  };
+  auto paths=windows(true,0.,2.,3,.1,2.,rollout,
+                     [](const Motion&,const Motion&){return false;},
+                     .6,[&](){return ++checked<3;});
+  EXPECT_TRUE(paths.empty());
+  EXPECT_EQ(3,checked);
+  EXPECT_EQ((std::vector<double>{0.,.1,.2}),departures);
+}
+
 TEST(Windows, duplicate_caps_leave_room_for_a_later_window) {
   // The length constraint limits all three requested speeds to the same
   // actual profile, up to bisection roundoff. A second window opens at 1s.

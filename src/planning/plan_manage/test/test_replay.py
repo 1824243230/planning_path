@@ -196,9 +196,13 @@ class Replay(unittest.TestCase):
             msg = self.plans[0]
             self.assertEqual(msg.traj_id, first['trajectory_id'])
             self.assertGreaterEqual(msg.start_time.to_sec()-first['stamp'], .0199)
-            # Computing and transferring the handover does not require
-            # holding a stationary car for the full braking reaction.
-            self.assertLessEqual(msg.start_time.to_sec()-first['stamp'], .1201)
+            # A normal solve targets half a grid plus the timing allowance
+            # and one command period, not the full 100 ms timeout.
+            self.assertLessEqual(msg.start_time.to_sec()-first['stamp'], .0701)
+            self.assertLessEqual(first['input_stamp'], first['launch_stamp'])
+            self.assertLessEqual(first['launch_stamp'], first['stamp'])
+            self.assertLessEqual(first['input_stamp'], first['observation_stamp'])
+            self.assertAlmostEqual(msg.start_time.to_sec()-first['launch_stamp'], .070, places=6)
             self.assertEqual(msg.order, 3)
             self.assertEqual(len(msg.knots), len(msg.pos_pts) + 4)
             self.assertAlmostEqual(msg.knots[-4] - msg.knots[3], (len(msg.yaw_pts) - 3) * msg.yaw_dt)

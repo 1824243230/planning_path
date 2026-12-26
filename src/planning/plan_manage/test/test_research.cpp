@@ -401,6 +401,30 @@ TEST(Research, hold_resume) {
   EXPECT_GE(r.winner,0)<<r.reason;
 }
 
+TEST(Research, a_crossing_can_still_open_a_later_departure) {
+  auto j=job();
+  auto scene=road();
+  scene.tracks={{8,10,{.802,-1.4},{0.,1.},.35,.04,true,true,8}};
+  j.scene=std::make_shared<const Scene>(scene);
+  j.start.time=10.12;
+  j.routes={{1,{{0,0},{.5,0}},.5}};
+  auto& b=j.config.bounds;
+  b.timing=.01;
+  b.ep=b.ev=b.accel=.005;
+  auto result=plan(j);
+  ASSERT_GE(result.winner,0)<<result.reason;
+  const auto& v=result.candidates.at(result.winner);
+  ASSERT_GE(v.seed_profile.size(),3u);
+  EXPECT_DOUBLE_EQ(0.,v.seed_profile[1].speed);
+  EXPECT_EQ(j.start.p,v.seed_profile[1].p);
+  // The first opening may support just a short prefix. A later one
+  // must still be considered, and can take the car all the way through.
+  EXPECT_TRUE(std::any_of(result.candidates.begin(),result.candidates.end(),[](const Candidate& c){
+    return c.accepted && c.seed_profile[1].speed==0 && std::abs(c.profile.back().p.x()-.5)<1e-7;
+  }));
+  EXPECT_TRUE(commit(j,result,scene,j.epoch,10.05,20.));
+}
+
 TEST(Research, rolling_prefix) {
   // No full-length trajectory fits. A shorter verified braking prefix does.
   auto j=job();
@@ -449,6 +473,35 @@ TEST(Research, measured_turn_handover) {
   EXPECT_NEAR(a.p.norm(),0.,1e-8);
   EXPECT_NEAR(a.speed,j.start.speed,1e-6);
   EXPECT_NEAR(a.steering,j.start.steering,1e-5);
+}
+
+TEST(Research, moving_straight_approach_stops_at_the_goal) {
+  for(double yaw:{0.,.7})for(double speed:{.3,.8,1.2,1.8,2.}) {
+    SCOPED_TRACE(::testing::Message()<<"yaw="<<yaw<<" speed="<<speed);
+    auto j=job();
+    const Vec axis(std::cos(yaw),std::sin(yaw));
+    j.start.p={-.4,.1};
+    j.start.yaw=yaw;
+    j.start.speed=speed;
+    const Vec goal=j.start.p+2.*axis;
+    j.routes={{1,{j.start.p,goal},2.}};
+    auto result=plan(j);
+    ASSERT_GE(result.winner,0)<<result.reason;
+    const auto& v=result.candidates.at(result.winner);
+    ASSERT_NEAR((v.seed_profile.back().p-goal).norm(),0.,1e-7);
+    ASSERT_GE(v.profile.size(),2u);
+    EXPECT_NEAR((v.profile.front().p-j.start.p).norm(),0.,1e-8);
+    EXPECT_NEAR(v.profile.front().speed,speed,1e-8);
+    EXPECT_NEAR((v.profile.back().p-goal).norm(),0.,1e-7);
+    EXPECT_NEAR(v.profile.back().speed,0.,1e-8);
+    for(size_t i=1;i<v.profile.size();++i) {
+      const auto& a=v.profile[i-1];
+      const auto& b=v.profile[i];
+      EXPECT_GE((b.p-a.p).dot(axis),-1e-9);
+      EXPECT_LE(std::abs(b.speed-a.speed),j.config.car.max_acc*(b.time-a.time)+1e-8);
+    }
+    EXPECT_TRUE(commit(j,result,*j.scene,j.epoch,10.05,20.));
+  }
 }
 
 TEST(Research, measured_turn_preserves_first_yaw_increment) {

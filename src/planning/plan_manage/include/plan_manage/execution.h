@@ -5,6 +5,34 @@
 #include <stdexcept>
 
 namespace tgh {
+// Select a future start before forecasting. The worker still has its
+// original wall-clock budget. The ROS-time handover is a separate limit.
+class HandoverTiming {
+ public:
+  double lead(const Config& c) const {
+    return (extended_ ? c.budget*.001 : normal(c)) + guard(c);
+  }
+
+  static bool inTime(const Config& c,double now,double start) {
+    return now+guard(c)<=start+1e-9;
+  }
+
+  void completed(const Config& c,double elapsed_s,bool timeout) {
+    // Leave room for a final recheck on the next round. A quick round
+    // restores the short lead. Never move an already planned trajectory.
+    extended_=timeout || !(elapsed_s>=0) || elapsed_s+c.reserve*.001>normal(c)+1e-9;
+  }
+
+ private:
+  bool extended_=false;
+  static double guard(const Config& c) {return c.bounds.timing+.01;} // One MPC period.
+  static double normal(const Config& c) {
+    // Half a planning step, with at least one reserve each for solving
+    // and checking unless the configured budget itself is shorter.
+    return std::min(c.budget*.001,std::max(.5*c.grid,2*c.reserve*.001));
+  }
+};
+
 // Owned by the single ROS callback thread. The planning worker builds
 // its own field. Keep the immutable source alive for Occupancy's reference.
 class ExecutionChecks {
@@ -51,6 +79,13 @@ struct Execution {
     const auto& p=spline.points;
     return scan_age>.5*c.grid && p.size()==4 && p[0]==p[1] && p[2]==p[3] &&
            spline.knots.size()==8 && spline.knots[4]-spline.knots[3]<=c.reaction+1e-8;
+  }
+
+  // On a consumed scan prefer a new observation to a duplicate solve.
+  // Bound the wait if scans are late or the active motion is ending.
+  bool canWaitForScan(const Config& c,double now,double stamp,double lead) const {
+    return now-stamp<c.grid+Config::monitor_period &&
+           end(c.control_timeout)>now+lead+Config::monitor_period;
   }
 
   // MPC stops at the first stationary span, even if the spline continues.

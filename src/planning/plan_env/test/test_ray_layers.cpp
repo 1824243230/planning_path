@@ -55,6 +55,36 @@ TEST(Map, ray_layers) {
   EXPECT_EQ(m.grid().at(8,2),-1);
 }
 
+TEST(Map, inflation_reuses_cells_and_keeps_scan_evidence) {
+  RayLayers m({8,5,1.,Vec(-2.,-1.),std::vector<char>(40,-1)},3);
+  const Vec sensor(-1.5,1.5);
+  ASSERT_TRUE(m.scan(sensor,{{.5,1.5,.5}},{},10.));
+  const Grid first=m.grid();
+  ASSERT_FALSE(first.beam_samples.empty());
+  std::vector<char> cells(40,42);
+  const auto* storage=cells.data();
+  m.inflateCells(.75,cells);
+  EXPECT_EQ(storage,cells.data());
+  EXPECT_EQ(1,cells.at(2*8+3));
+  EXPECT_EQ(-1,cells.at(3*8+3));
+  EXPECT_EQ(first.cells,m.grid().cells);
+  const Grid full=m.inflated(.75);
+  EXPECT_EQ(cells,full.cells);
+  EXPECT_EQ(first.beam_samples,full.beam_samples);
+  EXPECT_EQ(first.current_scan,full.current_scan);
+  EXPECT_EQ(first.origin,full.origin);
+
+  // A new scan clears the first hit and sees a wall at the right edge.
+  for(int i=0;i<3;++i)ASSERT_TRUE(m.scan(sensor,{{5.5,1.5,.5}},{},10.));
+  m.inflateCells(.75,cells);
+  EXPECT_EQ(storage,cells.data());
+  EXPECT_EQ(0,cells.at(2*8+3));
+  EXPECT_EQ(1,cells.at(2*8+6));
+  EXPECT_EQ(m.inflated(.75).cells,cells);
+  m.inflateCells(0.,cells);
+  EXPECT_EQ(m.grid().cells,cells);
+}
+
 TEST(Map, grazing_ray_does_not_erase_wall) {
   RayLayers m({100,50,.1,Vec::Zero(),std::vector<char>(5000,-1)},3);
   const Vec sensor(.5,.59);
@@ -73,6 +103,25 @@ TEST(Map, oblique_surface) {
   EXPECT_EQ(m.grid().at(35,45),1);
   for(int i=0;i<3;++i)m.scan({.1,4.5},{{8,4.5,.5}},{},10.);
   EXPECT_EQ(m.grid().at(35,45),0);
+}
+
+TEST(Map, a_new_hit_updates_the_view_used_to_clear_a_cell) {
+  const Vec side(.55,4.55),front(3.55,1.);
+  const Eigen::Vector3d hit(3.55,4.55,.5),far(3.55,8.55,.5);
+  for(bool oblique:{false,true}) {
+    SCOPED_TRACE(oblique);
+    RayLayers m({100,100,.1,Vec::Zero(),std::vector<char>(10000,-1)},3);
+    ASSERT_TRUE(m.scan(side,{hit},{},10.));
+    ASSERT_TRUE(m.scan(front,{hit},{},10.));
+    // Free rays oblique to the latest measured surface are still insufficient.
+    if(oblique)for(int i=0;i<3;++i)m.scan(side,{{8.55,4.55,.5}},{},10.);
+    ASSERT_EQ(1,m.grid().at(35,45));
+    for(int i=0;i<2;++i)m.scan(front,{far},{},10.);
+    EXPECT_EQ(1,m.grid().at(35,45));
+    m.scan(front,{far},{},10.);
+    EXPECT_EQ(0,m.grid().at(35,45));
+    EXPECT_EQ(0,m.inflated(.3).at(35,45));
+  }
 }
 
 TEST(Map, beam_evidence_is_frame_local) {

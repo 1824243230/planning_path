@@ -47,14 +47,12 @@ public:
 
   }
   
-  ~JumpPointSearch() {
-    for (int i = 0; i < allocate_num_; i++) {
-      delete path_node_pool_[i];
-    }
-  }
-
-
   void init() {
+    reset();
+    if (!(resolution_ > 0.) || !std::isfinite(resolution_)) {
+      path_node_pool_.clear();
+      return;
+    }
     /* ---------- map params ---------- */
     this->inv_resolution_ = 1.0 / resolution_;
     edt_environment_->getMapRegion(origin_, map_size_3d_);
@@ -63,9 +61,10 @@ public:
     cout << "map size: " << map_size_3d_.transpose() << endl;
     fail_sign_ = map_size_3d_ + Eigen::Vector3d(1, 1, 1);
     /* ---------- pre-allocated node ---------- */
-    path_node_pool_.resize(allocate_num_);
-    for (int i = 0; i < allocate_num_; i++) {
-      path_node_pool_[i] = new Node;
+    const size_t capacity = std::max(0, allocate_num_);
+    if (path_node_pool_.size() != capacity) {
+      path_node_pool_.clear();
+      path_node_pool_.resize(capacity);
     }
     expand_motions_ = {
       Eigen::Vector2d(resolution_, resolution_),
@@ -77,19 +76,19 @@ public:
       Eigen::Vector2d(-resolution_, 0),
       Eigen::Vector2d(-resolution_, -resolution_)};
 
-    use_node_num_ = 0;
-    iter_num_ = 0;
   }
 
   void reset() {
     expanded_nodes_.clear();
     path_nodes_.clear();
+    jps_path_.clear();
+    jps_path_points_.clear();
+    jps_path_distance_.clear();
 
-    std::priority_queue<NodePtr, std::vector<NodePtr>, NodeComparator0> empty_queue;
-    open_set_.swap(empty_queue);
+    open_set_.clear();
 
     for (int i = 0; i < use_node_num_; i++) {
-      NodePtr node = path_node_pool_[i];
+      NodePtr node = &path_node_pool_[i];
       node->parent = NULL;
       node->node_state = NOT_EXPAND;
     }
@@ -110,10 +109,10 @@ public:
   void setZ(double z) {z_ = z;}
 private:
   /* ---------- main data structure ---------- */
-  vector<NodePtr> path_node_pool_;
-  int use_node_num_, iter_num_;
+  vector<Node> path_node_pool_;
+  int use_node_num_ = 0, iter_num_ = 0;
   NodeHashTable0 expanded_nodes_;
-  std::priority_queue<NodePtr, std::vector<NodePtr>, NodeComparator0> open_set_;
+  GridOpenSet open_set_;
   std::vector<NodePtr> path_nodes_;
   Eigen::Vector3i end_index_;
   EDTEnvironment::Ptr edt_environment_;
@@ -122,12 +121,18 @@ private:
   vector<Eigen::Vector3d> jps_path_, jps_path_points_;
   std::vector<double> jps_path_distance_;
   /*----------- parameter -------------*/
-  double resolution_, lambda_heu_, margin_,  tie_breaker_;
+  double resolution_ = 0., lambda_heu_, margin_, tie_breaker_;
   double inv_resolution_;
   Eigen::Vector3d origin_, map_size_3d_;
   Eigen::Vector3d fail_sign_;
-  int allocate_num_;
-  double z_;
+  int allocate_num_ = 0;
+  double z_ = 0.;
+
+  bool inside(const Eigen::Vector2d& p) const {
+    return p.x() > origin_.x() && p.x() < map_size_3d_.x() &&
+           p.y() > origin_.y() && p.y() < map_size_3d_.y();
+  }
+  bool traversable(const Eigen::Vector2d& p) const;
 
   vector<Eigen::Vector2d> expand_motions_;
   void retrievePath(NodePtr end_node) {
@@ -156,7 +161,7 @@ private:
   }
   std::vector<Eigen::Vector3d> getPath() {
     vector<Eigen::Vector3d> path;
-    for (int i = 0; i < path_nodes_.size(); ++i) {
+    for (size_t i = 0; i < path_nodes_.size(); ++i) {
       path.push_back(path_nodes_[i]->position);
       // std::cout << "position: " <<  path_nodes_[i]->position.transpose() << ", cost: " << path_nodes_[i]->g_score << std::endl;
     }

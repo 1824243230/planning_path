@@ -85,7 +85,7 @@ bool observationStop(Occupancy& field,const Config& c,const Route& route,
 }
 
 namespace {
-Spline seedSpline(const Profile& path,const Config& c) {
+Spline seedSpline(const Profile& path,const Config& c,const Vec& goal) {
   Spline s;
   const auto& a=path.front();
   const double dt=path[1].time-a.time;
@@ -117,14 +117,30 @@ Spline seedSpline(const Profile& path,const Config& c) {
   const double curvature=std::tan(a.steering)/c.car.wheel_base;
   const Vec lateral=dt*dt*a.speed*a.speed*curvature*
                     Vec(-sin(a.yaw),cos(a.yaw));
+  s.points.reserve(path.size()+3);
+  s.knots.reserve(path.size()+7);
   s.points={a.p-v+lateral/3,a.p-lateral/6,a.p+v+lateral/3};
   // Q2-Q1 includes half the lateral increment. Accumulate the rollout's
   // heading changes from that edge, retaining the measured handover turn.
   const double offset=std::atan(.5*dt*a.speed*curvature);
+  // A straight rollout integrates v0 with half weight, whereas Q2 above
+  // already advances a full v0*dt. At a terminal stop, blend the remaining
+  // velocity controls toward the fastest bounded stop to remove the excess.
+  // Both sequences start at v0 and end at zero, so the blend preserves
+  // the handover and the speed and acceleration bounds.
+  auto lower=[&](size_t i){return std::max(0.,a.speed-i*dt*c.car.max_acc);};
+  double blend=0;
+  if(a.speed>0 && path.back().speed<=1e-9 && (path.back().p-goal).norm()<1e-7 &&
+     std::all_of(path.begin(),path.end(),[](const Motion& p){return std::abs(p.steering)<1e-9;})) {
+    double room=0;
+    for(size_t i=1;i<path.size();++i)room+=path[i].speed-lower(i);
+    if(room>0)blend=std::min(1.,.5*a.speed/room);
+  }
   for(size_t i=1;i<path.size();++i) {
     const auto& p=path[i];
     const double tangent=p.yaw+offset;
-    s.points.push_back(s.points.back()+dt*p.speed*Vec(cos(tangent),sin(tangent)));
+    const double speed=blend>0 ? (1-blend)*p.speed+blend*lower(i) : p.speed;
+    s.points.push_back(s.points.back()+dt*speed*Vec(cos(tangent),sin(tangent)));
   }
   // A terminal speed of zero repeats the last control once. The third
   // copy fixes terminal position, velocity and acceleration.
@@ -287,6 +303,8 @@ Result plan(const Job& job) {
   const double begin=job.start.time;
   if(!job.scene || job.routes.empty()) {out.reason="no-route";return out;}
   Occupancy field(*job.scene,c.bounds);
+  const bool moving=std::any_of(job.scene->tracks.begin(),job.scene->tracks.end(),
+                                [](const Track& t){return t.moving;});
   const bool baseline=c.variant!="standard";
   const Model model=baseline?C0:c.model;
   // Prediction and A get one fixed-time static proposal per EGVG branch.
@@ -338,11 +356,18 @@ Result plan(const Job& job) {
       };
       auto propagate=[&](double delay,double cap)->Profile {
         // Shorten only the local goal, retaining the complete braking tail.
+        size_t last_count=0;
         for(double h=std::min(available,4.4);h>=2*dt+delay-1e-6;h-=(h>.85?.4:dt)) {
           if(over())return {};
+          // follow() already shortens a near-goal rollout to the earliest
+          // reachable stop. Longer horizons repeat it for this delay and cap.
+          // Retry the exact stop horizon as it may avoid speed bisection.
+          if(last_count && h>=last_count*dt)continue;
           auto states=search.follow(job.start,guide,cap,delay,h,dt,c.brake);
-          if(states.empty() || !progress(states,route))continue;
-          auto seed=seedSpline(states,c);
+          if(states.empty())continue;
+          last_count=states.size();
+          if(!progress(states,route))continue;
+          auto seed=seedSpline(states,c,route.path.back());
           if(seed.points.size()==4 && job.start.speed>0) {
             // Reduce only the intermediate speed. Regenerate the timed
             // rollout so the search and the transmitted spline agree.
@@ -351,7 +376,7 @@ Result plan(const Job& job) {
               auto trial=search.follow(job.start,guide,slower,delay,2*dt,dt,c.brake);
               if(trial.size()!=3 || trial[1].speed>=states[1].speed ||
                  !progress(trial,route))break;
-              auto curve=seedSpline(trial,c);
+              auto curve=seedSpline(trial,c,route.path.back());
               if(curve.points.size()!=4)break;
               states=std::move(trial);
               seed=std::move(curve);
@@ -379,7 +404,7 @@ Result plan(const Job& job) {
           double length=std::min({c.brake*dt*dt/6,cap*dt/1.5,route.length});
           last.p+=length*Vec(cos(last.yaw),sin(last.yaw));
           Profile micro{job.start,last};
-          const auto seed=seedSpline(micro,c);
+          const auto seed=seedSpline(micro,c,route.path.back());
           if(progress(micro,route) && safeStop(seed))return micro;
         }
         return {};
@@ -387,8 +412,17 @@ Result plan(const Job& job) {
       auto pass=[&](const Motion& a,const Motion& b) {
         return baseline || field.check({a.p,b.p},a.time,b.time,C3);
       };
+      // With no moving tracks, waiting only grows the unknown region.
+      // Retain delays when the vehicle can unwind steering at rest.
+      const double max_delay=moving || job.start.steering!=0 ? std::min(2.,available) : 0.;
+      double held=begin;
+      auto extend_wait=[&]() {
+        if(over() || !field.check({job.start.p},held,held+dt,C3))return false;
+        held+=dt;  // Same absolute times as successive TimedSearch steps.
+        return true;
+      };
       choices[r]=windows(strategy!=1 && !baseline,job.start.speed,c.car.max_vel,count,dt,
-                         std::min(2.,available),propagate,pass,turn_speed);
+                         max_delay,propagate,pass,turn_speed,extend_wait);
 
       if(choices[r].empty()) {
         out.reason=field.reason.empty()?"no-window":field.reason;
@@ -407,7 +441,7 @@ Result plan(const Job& job) {
       if(valid && model!=C0 && !constructed){++out.constructed;constructed=true;}
       return valid;
     };
-    auto optimized=optimize(seedSpline(candidate.seed_profile,c),c.car,job.start.yaw,rebuild,
+    auto optimized=optimize(seedSpline(candidate.seed_profile,c,route.path.back()),c.car,job.start.yaw,rebuild,
                              !baseline && strategy!=1 && c.retime,job.deadline);
     if(!optimized.ok) {
       out.reason=candidate.reason=optimized.reason=="corridor" && !field.reason.empty()?field.reason:optimized.reason;
@@ -439,8 +473,6 @@ Result plan(const Job& job) {
     }
     ++out.postcheck;
     candidate.accepted=true;
-    const bool moving=std::any_of(job.scene->tracks.begin(),job.scene->tracks.end(),
-                                  [](const Track& t){return t.moving;});
     candidate.yield=(k>0 && moving) || (candidate.profile[1].speed<1e-8 && job.start.speed==0);
     double margin=0;
     if(job.start.speed==0 && !baseline && c.margin_weight>0)

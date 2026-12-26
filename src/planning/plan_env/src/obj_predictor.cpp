@@ -87,7 +87,7 @@ void ObjPredictor::init() {
   predict_trajs_->resize(obj_num_);
 
   obj_scale_.reset(new vector<Eigen::Vector3d>);
-  obj_scale_->resize(obj_num_);
+  obj_scale_->resize(obj_num_, Eigen::Vector3d::Zero());
   scale_init_.resize(obj_num_);
   for (int i = 0; i < obj_num_; i++)
     scale_init_[i] = false;
@@ -192,9 +192,12 @@ void ObjPredictor::predictCallback(const ros::TimerEvent& e) {
 // 把所有obj的cube尺寸记录下来，如果全部都记录了，就关闭这个sub
 void ObjPredictor::markerCallback(const visualization_msgs::MarkerConstPtr& msg) {
   int idx = msg->id;
-  (*obj_scale_)[idx](0) = msg->scale.x;
-  (*obj_scale_)[idx](1) = msg->scale.y;
-  (*obj_scale_)[idx](2) = msg->scale.z;
+  if (idx < 0 || idx >= obj_num_ || msg->action != visualization_msgs::Marker::ADD) return;
+  const Eigen::Vector3d scale(msg->scale.x, msg->scale.y, msg->scale.z);
+  // Keep listening for a usable size instead of closing the subscription
+  // on an invalid first measurement.
+  if (!scale.allFinite() || (scale.array() <= 0.).any()) return;
+  (*obj_scale_)[idx] = scale;
 
   scale_init_[idx] = true;
 
@@ -213,6 +216,10 @@ void ObjPredictor::predictConstVel() {
     /* ---------- get the last two point ---------- */
     list<Eigen::Vector4d> his;
     obj_histories_[i]->getHistory(his);
+    if (his.size() < 2) {
+      predict_trajs_->at(i).polys.clear();
+      continue;
+    }
     list<Eigen::Vector4d>::iterator list_it = his.end();
 
     /* ---------- test iteration ---------- */
@@ -230,6 +237,10 @@ void ObjPredictor::predictConstVel() {
     --list_it;
     q1 = (*list_it).head(3);
     t1 = (*list_it)(3);
+    if (!(t2 > t1) || !q1.allFinite() || !q2.allFinite()) {
+      predict_trajs_->at(i).polys.clear();
+      continue;
+    }
 
     Eigen::Matrix<double, 2, 3> p01, q12;
     q12.row(0) = q1.transpose();
@@ -253,7 +264,7 @@ void ObjPredictor::predictConstVel() {
 }
 
 void ObjPredictor::visualizeObj(int id) {
-  if(!pred_success_) return;
+  if (!pred_success_ || !predict_trajs_->at(id).valid() || !scale_init_[id]) return;
   
   Eigen::Vector3d pos, color, scale;
   pos = getPositionAtTime(id, 1.0);

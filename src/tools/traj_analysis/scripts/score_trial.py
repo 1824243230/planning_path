@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections import Counter
 import hashlib
 import json
-from math import hypot
+from math import hypot, isfinite
 from pathlib import Path
 
 import numpy as np
@@ -127,9 +127,45 @@ def arrival(odom, commands, goal):
     return float(t[hits[0] + 2]) if len(hits) else None
 
 
+# Id-only acknowledgements and revocations use the recorder's clock.
+# Allow one 10 ms controller tick and the 10 ms clock bound.
+CONTROL_TOLERANCE = .02
+LATENCY_STAGES = ('observation_to_decision_ms', 'decision_to_start_ms', 'start_to_active_ms',
+                  'input_to_launch_ms', 'launch_to_decision_ms', 'input_to_active_ms')
+
+
+def _timestamp(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+
+def _latency_stages(stages, decision, start, active):
+    """Append complete sets of simulator-time deltas only, in decision order."""
+    obs, stamp = decision['observation_stamp'], decision['stamp']
+    if not _timestamp(start) or start <= stamp or active < start - CONTROL_TOLERANCE:
+        return
+    stages['observation_to_decision_ms'].append((stamp - obs) * 1000)
+    stages['decision_to_start_ms'].append((start - stamp) * 1000)
+    stages['start_to_active_ms'].append((active - start) * 1000)
+
+    # The final safety check may use a scan newer than the solver input.
+    # Neither the latest scan nor wall-clock plan_ms can recover a missing launch.
+    source, launch = decision.get('input_stamp'), decision.get('launch_stamp')
+    if (_timestamp(source) and _timestamp(launch) and
+            0 <= source <= launch <= stamp and source <= obs):
+        stages['input_to_launch_ms'].append((launch - source) * 1000)
+        stages['launch_to_decision_ms'].append((stamp - launch) * 1000)
+        stages['input_to_active_ms'].append((active - source) * 1000)
+
+
 def diagnostics(spec, rec, truth, end):
     decisions = rec.get('decisions', [])
     active = {idx: t for t, idx in rec.get('active', [])}
+    acknowledgements = Counter(idx for _, idx in rec.get('active', []))
+    starts = {}
+    for publication in rec.get('publications', []):
+        idx = publication.get('id')
+        starts[idx] = publication.get('start') if idx not in starts else None
+    stages = {name: [] for name in LATENCY_STAGES}
     commits = Counter(d['trajectory_id'] for d in decisions if d.get('committed') is True)
     invalid = len(active) != len(rec.get('active', [])) or any(commits[i] != 1 for i in active)
     latency, errors, plan_ms, branches, reasons = [], [], [], [], []
@@ -150,12 +186,15 @@ def diagnostics(spec, rec, truth, end):
             reasons.append(d['reason'])
         idx = d.get('trajectory_id')
         if d.get('committed') is True and idx in active and commits[idx] == 1:
-            if not (d.get('observation_stamp', np.inf) <= d['stamp'] <= active[idx]):
+            obs = d.get('observation_stamp')
+            if not (_timestamp(obs) and _timestamp(d.get('stamp')) and _timestamp(active[idx])
+                    and obs <= d['stamp'] <= active[idx]):
                 invalid = True
                 continue
             late += int(d.get('timeout') or (elapsed is not None and elapsed > spec['budget_ms']))
-            if d.get('observation_stamp') is not None:
-                latency.append((active[idx] - d['observation_stamp']) * 1000)
+            latency.append((active[idx] - obs) * 1000)
+            if acknowledgements[idx] == 1:
+                _latency_stages(stages, d, starts.get(idx), active[idx])
             if 'branch' in d:
                 branches.append(d['branch'])
         if len(truth) < 2:
@@ -194,7 +233,8 @@ def diagnostics(spec, rec, truth, end):
                 unexplored=unexplored, timeouts=timeouts, invalidations=len(rec.get('invalid', [])),
                 switches=sum(a != b for a, b in zip(branches, branches[1:])), prediction_m=errors,
                 invalid_activation=invalid, latency_ms=latency, plan_ms=plan_ms, late_adoptions=late, safe=safe, unsafe=unsafe,
-                false_rejections=rejected, missed=missed, decision_reasons=reasons, fixed=fixed)
+                false_rejections=rejected, missed=missed, decision_reasons=reasons, fixed=fixed,
+                **stages)
 
 
 def observed_actor(spec, decisions, clouds, truth, t0, crossing):
@@ -329,19 +369,16 @@ def execution_evidence(window, end, reached):
         return False
     for p in sent:
         idx = p['id']
-        start = p['start']
-        if not np.isfinite(start) or not decision_times[idx] < start:
+        start = p.get('start')
+        if not _timestamp(start) or not decision_times[idx] < start:
             return False
-        # Id-only acknowledgements and revocations use the recorder's
-        # clock. Allow one 10 ms controller tick and the 10 ms clock bound.
-        tolerance = .02
         if idx in active:
-            if active[idx] < start - tolerance:
+            if active[idx] < start - CONTROL_TOLERANCE:
                 return False
             continue
         if start > end:
             continue
-        if not any(through >= idx and decision_times[idx] - tolerance <= t <= start + tolerance
+        if not any(through >= idx and decision_times[idx] - CONTROL_TOLERANCE <= t <= start + CONTROL_TOLERANCE
                    for t, through in window['invalid']):
             return False
     return True

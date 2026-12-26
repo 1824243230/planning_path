@@ -56,13 +56,19 @@ target_link_libraries( path_searching
     )  
 
 if(CATKIN_ENABLE_TESTING)
-  # Link the original searches against a free-space distance fixture, so
+  # Link the original searches against a deterministic distance fixture, so
   # these tests run without a ROS master or a map server.
   catkin_add_gtest(test_grid_astar test/test_grid_astar.cpp src/astar.cpp src/astar_2D.cpp)
   if(TARGET test_grid_astar)
     target_link_libraries(test_grid_astar ${roscpp_LIBRARIES} gtest_main)
     target_compile_options(test_grid_astar PRIVATE -O1 -g0)
     set_source_files_properties(test/test_grid_astar.cpp PROPERTIES COMPILE_FLAGS "-fno-access-control")
+  endif()
+  catkin_add_gtest(test_jps test/test_jps.cpp src/jump_point_search.cpp)
+  if(TARGET test_jps)
+    target_link_libraries(test_jps ${roscpp_LIBRARIES} gtest_main)
+    target_compile_options(test_jps PRIVATE -O1 -g0)
+    set_source_files_properties(test/test_jps.cpp PROPERTIES COMPILE_FLAGS "-fno-access-control")
   endif()
   catkin_add_gtest(test_timed_search test/test_timed_search.cpp)
   if(TARGET test_timed_search)

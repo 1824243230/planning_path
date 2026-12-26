@@ -35,6 +35,42 @@ TEST(Execution, reuse_geometry_only_for_the_same_snapshot_and_recheck_time) {
 Execution move(int id,double start,double dt) {
   return {{{{0,0},{0,0},{.002,0},{.002,0}},{0,0,0,0,dt,dt,dt,dt},{}},start,id,{}};
 }
+TEST(Execution, handover_targets_half_a_grid_and_recovers_after_a_slow_round) {
+  Config c;
+  c.bounds.timing=.01;
+  HandoverTiming timing;
+  EXPECT_NEAR(.070,timing.lead(c),1e-9);
+  EXPECT_TRUE(timing.inTime(c,4.05,4.07));
+  EXPECT_FALSE(timing.inTime(c,4.051,4.07));
+  timing.completed(c,.051,true);
+  EXPECT_NEAR(.120,timing.lead(c),1e-9);
+  // A slow but successful solve still needs the longer window.
+  timing.completed(c,.040,false);
+  EXPECT_NEAR(.120,timing.lead(c),1e-9);
+  // Even in a very quick frame, retain the normal lead for the next
+  // observation and the braking check near an unknown boundary.
+  for(double dt:{.030,.010,.001,0.}) {
+    timing.completed(c,dt,false);
+    EXPECT_NEAR(.070,timing.lead(c),1e-9);
+  }
+  c.budget=35;
+  EXPECT_NEAR(.055,timing.lead(c),1e-9);
+  c.budget=100;
+  c.reserve=45;
+  EXPECT_NEAR(.110,timing.lead(c),1e-9);
+  c.bounds.timing=.021;
+  EXPECT_NEAR(.121,timing.lead(c),1e-9);
+}
+
+TEST(Execution, skip_duplicate_input_only_while_a_replacement_can_still_arrive) {
+  Config c;
+  c.bounds.timing=.01;
+  auto run=move(1,4.,.5);
+  EXPECT_TRUE(run.canWaitForScan(c,4.01,3.93,.07));
+  EXPECT_FALSE(run.canWaitForScan(c,4.10,3.93,.07)); // late scan
+  EXPECT_FALSE(run.canWaitForScan(c,4.39,4.31,.07)); // nearing expiry
+  EXPECT_FALSE(move(2,4.,.1).canWaitForScan(c,4.01,3.93,.07));
+}
 TEST(Execution, revoke_conflict) {
   std::optional<Execution> active=move(8,.95,.5),pending;
   const Scene clear{1,.95,{100,100,.1,{-5,-5},std::vector<char>(10000,0)},{}};

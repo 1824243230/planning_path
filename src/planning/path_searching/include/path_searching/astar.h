@@ -391,6 +391,30 @@ public:
  */
 typedef Node* NodePtr;
 
+// Keep each heap key immutable. Relaxation pushes a new entry for the
+// same pool node, and pop discards outdated scores and closed nodes.
+class GridOpenSet {
+  struct Entry {
+    double score;
+    NodePtr node;
+    bool operator<(const Entry& other) const { return score > other.score; }
+  };
+  std::priority_queue<Entry> entries_;
+
+ public:
+  void push(NodePtr node) { entries_.push({node->f_score, node}); }
+  void clear() { entries_ = {}; }
+  NodePtr pop() {
+    while (!entries_.empty()) {
+      const auto entry = entries_.top();
+      entries_.pop();
+      if (entry.node->node_state == IN_OPEN_SET && entry.score == entry.node->f_score)
+        return entry.node;
+    }
+    return nullptr;
+  }
+};
+
 
 
 /* ============================================================
@@ -858,23 +882,23 @@ private:
    *
    * A* 运行之前预先：
    *
-   *     new allocate_num_ 个 Node
+   *     连续分配 allocate_num_ 个 Node
    *
    * 搜索过程中不再频繁 new。
    */
-  vector<NodePtr> path_node_pool_;
+  vector<Node> path_node_pool_;
 
 
   /**
    * @brief 当前已经从节点池使用了多少节点
    */
-  int use_node_num_;
+  int use_node_num_ = 0;
 
 
   /**
    * @brief 搜索循环执行次数
    */
-  int iter_num_;
+  int iter_num_ = 0;
 
 
 
@@ -901,17 +925,13 @@ private:
    *
    * 的节点。
    *
-   * NodeComparator0 保证：
+   * GridOpenSet 保证：
    *
    *     f_score 最小
    *
-   * 的节点优先位于 top()。
+   * 的节点优先出队。
    */
-  std::priority_queue<
-      NodePtr,
-      std::vector<NodePtr>,
-      NodeComparator0>
-      open_set_;
+  GridOpenSet open_set_;
 
 
 
@@ -984,7 +1004,7 @@ private:
   /**
    * @brief 节点池最大节点数量
    */
-  int allocate_num_;
+  int allocate_num_ = 0;
 
 
   /**
@@ -1126,17 +1146,9 @@ public:
    * ========================================================== */
 
 
-  Astar(){};
-
-
-  /**
-   * 析构时通常释放：
-   *
-   * path_node_pool_
-   *
-   * 中提前 new 出来的 Node。
-   */
-  ~Astar();
+  Astar() = default;
+  Astar(const Astar&) = delete;
+  Astar& operator=(const Astar&) = delete;
 
 
 
@@ -1206,7 +1218,7 @@ public:
    *        是否考虑时间维度
    *
    * @param time_start
-   *        起始时间
+   *        动态搜索的非负起始时间，默认值 -1 表示从相对时间 0 开始
    */
   int search(
       Eigen::Vector3d start_pt,

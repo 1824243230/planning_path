@@ -60,8 +60,9 @@ std::vector<Eigen::Vector2i> bresenham(const Eigen::Vector2i& start, const Eigen
 
 // 处理一组点，返回连接所有点的连线上的所有点，避免重复点
 std::vector<Eigen::Vector2i> connectPoints(const std::vector<Eigen::Vector2i>& points) {
+    if (points.size() < 2) return points;
     std::vector<Eigen::Vector2i> result;
-    for (size_t i = 0; i < points.size() - 1; ++i) {
+    for (size_t i = 0; i + 1 < points.size(); ++i) {
         std::vector<Eigen::Vector2i> linePoints = bresenham(points[i], points[i + 1]);
 
         if (i > 0 && !result.empty()) {
@@ -78,12 +79,8 @@ std::vector<Eigen::Vector2i> connectPoints(const std::vector<Eigen::Vector2i>& p
 std::vector<double> computePathDistances(const std::vector<Eigen::Vector3d>& path) {
     std::vector<double> distances(path.size(), 0.0);
     // 从倒数第二个点开始，往前累加路径距离
-    for (int i = path.size() - 2; i >= 0; --i) {
-        // 计算当前点和下一个点之间的欧氏距离
-        double segmentDistance = (path[i + 1] - path[i]).norm();
-        
-        // 当前点到终点的距离 = 下一个点到终点的距离 + 当前段的距离
-        distances[i] = distances[i + 1] + segmentDistance;
+    for (size_t i = path.size(); i > 1; --i) {
+        distances[i - 2] = distances[i - 1] + (path[i - 1] - path[i - 2]).norm();
     }
     return distances;
 }
@@ -93,8 +90,13 @@ namespace fast_planner
 
 int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic, double time_start)
 {
-  NodePtr cur_node = path_node_pool_[0];
+  if (use_node_num_ > 0) reset();
+  if (path_node_pool_.empty() || !(resolution_ > 0.) || !std::isfinite(resolution_) ||
+      !start_pt.allFinite() || !end_pt.allFinite())
+    return NO_PATH;
   z_ = start_pt.z();
+  if (!traversable(start_pt.head(2)) || !traversable(end_pt.head(2))) return NO_PATH;
+  NodePtr cur_node = &path_node_pool_[0];
   cur_node->parent = NULL;
   cur_node->position = start_pt;
   cur_node->index = posToIndex(start_pt);
@@ -107,15 +109,12 @@ int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bo
   open_set_.push(cur_node);
   use_node_num_ += 1;
   expanded_nodes_.insert(cur_node->index, cur_node);
-  NodePtr neighbor = NULL;
   NodePtr terminate_node = NULL;
 
 
   // main loop
-  while (!open_set_.empty())
+  while ((cur_node = open_set_.pop()))
   {
-    // pop current node from open list
-    cur_node = open_set_.top();
     /* ---------- determine termination ---------- */
     bool reach_end = abs(cur_node->index(0) - end_index_(0)) <= 1 &&
         abs(cur_node->index(1) - end_index_(1)) <= 1;
@@ -127,8 +126,7 @@ int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bo
       retrievePath(terminate_node);
       return REACH_END;
     }
-    /* ---------- pop node and add to close set ---------- */
-    open_set_.pop();
+    /* ---------- add to close set ---------- */
     cur_node->node_state = IN_CLOSE_SET;
     iter_num_ += 1;
 
@@ -164,7 +162,8 @@ int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bo
 
       //是一个新的节点
       if (pro_node == NULL) {
-        pro_node = path_node_pool_[use_node_num_];
+        if (size_t(use_node_num_) >= path_node_pool_.size()) return NO_PATH;
+        pro_node = &path_node_pool_[use_node_num_];
         pro_node->index = pro_id;
         pro_node->position = Eigen::Vector3d(pro_pos(0), pro_pos(1), z_);
         pro_node->f_score = tmp_f_score;
@@ -176,10 +175,6 @@ int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bo
         expanded_nodes_.insert(pro_id, pro_node);
 
         use_node_num_ += 1;
-        if (use_node_num_ == allocate_num_) {
-          cout << "[JPS]: run out of memory." << endl;
-          return NO_PATH;
-        }
       } else if (pro_node->node_state == IN_OPEN_SET) {
         if (tmp_g_score < pro_node->g_score) {
           // pro_node->index = pro_id;
@@ -187,6 +182,7 @@ int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bo
           pro_node->f_score = tmp_f_score;
           pro_node->g_score = tmp_g_score;
           pro_node->parent = cur_node;
+          open_set_.push(pro_node);
         }
       } else {
         cout << "[JPS]: error type in searching: " << pro_node->node_state << endl;
@@ -196,6 +192,12 @@ int JumpPointSearch::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bo
   cout << "[JPS]: Open set empty!" << std::endl;
 
   return NO_PATH;
+}
+
+bool JumpPointSearch::traversable(const Vector2d& p) const {
+  if (!inside(p)) return false;
+  Eigen::Vector3d point(p.x(), p.y(), z_);
+  return edt_environment_->evaluateCoarseEDT(point, -1., true) >= .2;
 }
 
 /**
@@ -212,12 +214,7 @@ Vector2d JumpPointSearch::jump(const Vector2d& cur_pos, const Vector2d& motion)
   Vector2d pro_pos = cur_pos + motion;
   // std::cout << "--------" << pro_pos.transpose() << std::endl;
   // next node hit the boundary or obstacle
-  if (pro_pos(0) <= origin_(0) || pro_pos(0) >= map_size_3d_(0) || pro_pos(1) <= origin_(1) ||
-      pro_pos(1) >= map_size_3d_(1)) {
-    // cout << "[JPS]: outside map at " << pro_pos.transpose() << endl;
-    return Vector2d(fail_sign_(0), fail_sign_(1));
-  }
-  if (edt_environment_->sdf_map_->getDistance2D(pro_pos) < 0.2)
+  if (!traversable(pro_pos))
   {
     // cout << "[JPS]: occlusion at" << pro_pos.transpose() << endl;
     return Vector2d(fail_sign_(0), fail_sign_(1));
@@ -262,47 +259,19 @@ Vector2d JumpPointSearch::jump(const Vector2d& cur_pos, const Vector2d& motion)
  */
 bool JumpPointSearch::detectForceNeighbor(const Vector2d& cur_pos, const Vector2d& motion)
 {
-  double x = cur_pos.x();
-  double y = cur_pos.y();
-  double x_dir = motion.x();
-  double y_dir = motion.y();
-
-  // horizontal
-  if (x_dir && !y_dir)
-  {
-    if(edt_environment_->sdf_map_->getDistance2D(Vector2d(x, y + resolution_)) < 0.2 && 
-       !edt_environment_->sdf_map_->getDistance2D(Vector2d(x + x_dir, y + resolution_)) < 0.2)
-       return true;
-
-    if(edt_environment_->sdf_map_->getDistance2D(Vector2d(x, y - resolution_)) < 0.2 && 
-       !edt_environment_->sdf_map_->getDistance2D(Vector2d(x + x_dir, y - resolution_)) < 0.2)
-       return true;
-  }
-
-  // vertical
-  if (!x_dir && y_dir)
-  {
-    if(edt_environment_->sdf_map_->getDistance2D(Vector2d(x + resolution_, y)) < 0.2 && 
-       !edt_environment_->sdf_map_->getDistance2D(Vector2d(x + resolution_, y + y_dir)) < 0.2)
-       return true;
-
-    if(edt_environment_->sdf_map_->getDistance2D(Vector2d(x - resolution_, y)) < 0.2 && 
-       !edt_environment_->sdf_map_->getDistance2D(Vector2d(x - resolution_, y + y_dir)) < 0.2)
-       return true;
-  }
-
-  // diagonal
-  if (x_dir && y_dir)
-  {
-    if(edt_environment_->sdf_map_->getDistance2D(Vector2d(x - x_dir, y)) < 0.2 && 
-       !edt_environment_->sdf_map_->getDistance2D(Vector2d(x - x_dir, y + y_dir)) < 0.2)
-       return true;
-
-    if(edt_environment_->sdf_map_->getDistance2D(Vector2d(x, y - y_dir)) < 0.2 && 
-       !edt_environment_->sdf_map_->getDistance2D(Vector2d(x + x_dir, y - y_dir)) < 0.2)
-       return true;
-  }
-
+  // A blocked side creates a forced neighbor only if the forward cell
+  // on that side meets the same clearance threshold as an ordinary jump.
+  auto forced = [&](Vector2d side, Vector2d forward) {
+    const Vector2d neighbor = cur_pos + side;
+    return !traversable(neighbor) && traversable(neighbor + forward);
+  };
+  const double dx = motion.x(), dy = motion.y();
+  if (dx && dy)
+    return forced({-dx, 0}, {0, dy}) || forced({0, -dy}, {dx, 0});
+  if (dx)
+    return forced({0, resolution_}, motion) || forced({0, -resolution_}, motion);
+  if (dy)
+    return forced({resolution_, 0}, motion) || forced({-resolution_, 0}, motion);
   return false;
 }
 

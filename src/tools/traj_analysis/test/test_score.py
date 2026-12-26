@@ -64,6 +64,54 @@ class ActualVehicle(unittest.TestCase):
         self.assertAlmostEqual(result['latency_ms'][0], 30)
         self.assertFalse(result['arrived'])
 
+    def test_latency_stages_use_ids_and_keep_signed_clock_skew(self):
+        from score_trial import score
+        # A newer observation arrived during the solve. The recorder saw
+        # the first acknowledgement 2 ms before the scheduled start.
+        first = dict(stamp=10.005, observation_stamp=10.003, trajectory_id=1,
+                     input_stamp=9.987, launch_stamp=10.001, committed=True, plan_ms=65)
+        legacy = dict(stamp=10.009, observation_stamp=9.999, trajectory_id=2, committed=True)
+        self.record.update(decisions=[first, legacy, dict(first, trajectory_id=3)],
+                           active=[[10.011, 1], [10.019, 2]],
+                           publications=[dict(id=2, stamp=10.010, start=10.015),
+                                         dict(id=3, stamp=10.006, start=10.013),
+                                         dict(id=1, stamp=10.007, start=10.013)])
+        result = score(self.run_spec, self.record)
+        for field, expected in dict(latency_ms=[8, 20], observation_to_decision_ms=[2, 10],
+                                    decision_to_start_ms=[8, 6], start_to_active_ms=[-2, 4],
+                                    input_to_launch_ms=[14], launch_to_decision_ms=[4],
+                                    input_to_active_ms=[24]).items():
+            with self.subTest(field=field):
+                self.assertEqual([round(t, 6) for t in result[field]], expected)
+
+    def test_latency_stages_skip_incomplete_or_ambiguous_evidence(self):
+        from score_trial import score
+        event = dict(stamp=10., observation_stamp=9.99, trajectory_id=4, committed=True,
+                     input_stamp=9.98, launch_stamp=9.995)
+        sent = dict(id=4, stamp=10.001, start=10.008)
+        self.record.update(active=[[10.01, 4]], decisions=[event], publications=[sent])
+        for updates in (dict(publications=[]), dict(publications=[sent, sent]),
+                        dict(publications=[dict(sent, id=5)]), dict(publications=[dict(id=4)]),
+                        dict(publications=[dict(sent, start=float('nan'))]),
+                        dict(publications=[dict(sent, start=9.999)]),
+                        dict(publications=[dict(sent, start=10.04)]),
+                        dict(active=[[10.01, 4], [10.012, 4]])):
+            with self.subTest(updates=updates):
+                out = score(self.run_spec, dict(self.record, **updates))
+                self.assertEqual(len(out['latency_ms']), 1)
+                for field in ('observation_to_decision_ms', 'decision_to_start_ms',
+                              'start_to_active_ms', 'input_to_launch_ms',
+                              'launch_to_decision_ms', 'input_to_active_ms'):
+                    self.assertEqual(out[field], [])
+        for updates in (dict(launch_stamp=None), dict(input_stamp=9.999),
+                        dict(launch_stamp=10.001), dict(input_stamp=float('-inf'))):
+            with self.subTest(updates=updates):
+                out = score(self.run_spec, dict(self.record, decisions=[dict(event, **updates)]))
+                self.assertAlmostEqual(out['decision_to_start_ms'][0], 8)
+                self.assertEqual(out['input_to_launch_ms'], [])
+                self.assertEqual(out['launch_to_decision_ms'], [])
+                self.assertEqual(out['input_to_active_ms'], [])
+
     def test_reused_ids(self):
         from score_trial import score
         self.record.update(truth=[[t, 21, 0] for t in (10, 10.02)], active=[[10.01, 2]],

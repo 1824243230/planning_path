@@ -15,8 +15,11 @@ class RayLayers {
             const std::vector<Track>& tracks, double range, double sensor_z=0.);
   const Grid& grid() const { return grid_; }
   bool visibleFree(Vec p) const;
+  // Reuse the topology map's cell buffer without cloning the scan samples.
+  void inflateCells(double radius, std::vector<char>& cells) const;
   Grid inflated(double radius) const;
  private:
+  void expandObstacles(double radius, std::vector<char>& cells) const;
   Grid grid_;
   std::vector<unsigned char> misses_;
   int threshold_;

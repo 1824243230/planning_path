@@ -73,6 +73,8 @@ rostest traj_analysis closed_loop.test
 
 第一项仿真检查默认走廊中车辆能否到达并停稳，同时检查 Gazebo 模型的位置。第二项覆盖四种动态场景与回放隔离。批量实验、评分规则和结果目录见[评测说明](src/tools/traj_analysis/README.md)。
 
+[路径规划性能报告](docs/planning-performance.md)给出了局部规划耗时、直线停车终点误差和离线基准的复现步骤。[观测到控制接管的时延对照](docs/handover-latency.md)记录了四场景实测、交接余量和未采用的方案。
+
 ## 构建依赖
 
 开发环境为 Ubuntu 20.04、ROS 1 Noetic、Gazebo 11、C++17、Python 3.8。安装 ROS Noetic 桌面完整版后，按需补充以下依赖。

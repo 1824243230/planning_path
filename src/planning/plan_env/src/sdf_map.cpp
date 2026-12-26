@@ -3252,7 +3252,7 @@ void SDFMap::researchCloud(const sensor_msgs::PointCloud2& cloud) {
   if(!layers_->scan(sensor.head<2>(),world,tracks,mp_.max_ray_length_,sensor.z())) return;
   tracker_.observeFree([&](tgh::Vec p){return layers_->visibleFree(p);});
   const auto& grid=layers_->grid();
-  md_.occupancy_buffer_inflate_2D_=layers_->inflated(mp_.obstacles_inflation_).cells;
+  layers_->inflateCells(mp_.obstacles_inflation_,md_.occupancy_buffer_inflate_2D_);
   if(voronoi_layer_->update_by_occupancy_map(md_.occupancy_buffer_inflate_2D_,grid.nx,grid.ny))
     voronoi_layer_->getESDFMap(md_.distance_buffer_all_2D_);
   md_.local_bound_min_=md_.total_bound_min_=Eigen::Vector3i::Zero();

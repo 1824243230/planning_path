@@ -30,16 +30,29 @@ using namespace std;
 using namespace Eigen;
 
 namespace fast_planner {
-Astar::~Astar() {
-  for (int i = 0; i < allocate_num_; ++i) {
-    delete path_node_pool_[i];
-  }
-}
 
 int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic, double time_start) {
   /* ---------- initialize ---------- */
-  if (path_node_pool_.empty() || (dynamic && !(time_resolution_ > 0.))) return NO_PATH;
-  NodePtr cur_node = path_node_pool_[0];
+  if (use_node_num_ > 0) reset();
+  // The default -1 is a static EDT sentinel. For relative predictions,
+  // anchor the whole search at zero so the first edge arrives at t=1.
+  if (dynamic && time_start == -1.) time_start = 0.;
+  if (path_node_pool_.empty() || !(resolution_ > 0.) || !std::isfinite(resolution_) ||
+      (dynamic && (!(time_resolution_ > 0.) || !std::isfinite(time_resolution_) ||
+                   !std::isfinite(time_start) || time_start < 0.))) return NO_PATH;
+  // SDFMap supplies the map extent, in metres from its world origin.
+  const Vector3d upper = origin_ + map_size_3d_;
+  auto inside = [&](const Vector3d& p) {
+    return (p.array() > origin_.array()).all() && (p.array() < upper.array()).all();
+  };
+  if (!inside(start_pt) || !inside(end_pt)) return NO_PATH;
+  // The one-cell termination tolerance can succeed before any expansion.
+  // Check the requested endpoints too, using arrival time for a moving goal area.
+  auto clear = [&](Vector3d p, double time) {
+    return edt_environment_->evaluateCoarseEDT(p, dynamic ? time : -1.) > margin_;
+  };
+  if (!clear(start_pt, time_start) || (!dynamic && !clear(end_pt, 0.))) return NO_PATH;
+  NodePtr cur_node = &path_node_pool_[0];
   cur_node->parent = NULL;
   cur_node->position = start_pt;
   cur_node->index = posToIndex(start_pt);
@@ -66,9 +79,8 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
   NodePtr terminate_node = NULL;
 
   /* ---------- search loop ---------- */
-  while (!open_set_.empty()) {
+  while ((cur_node = open_set_.pop())) {
     /* ---------- get lowest f_score node ---------- */
-    cur_node = open_set_.top();
     // cout << "pos: " << cur_node->state.head(3).transpose() << endl;
     // cout << "time: " << cur_node->time << endl;
     // cout << "dist: " <<
@@ -81,7 +93,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
     bool reach_end = abs(cur_node->index(0) - end_index(0)) <= 1 &&
         abs(cur_node->index(1) - end_index(1)) <= 1 && abs(cur_node->index(2) - end_index(2)) <= 1;
 
-    if (reach_end) {
+    if (reach_end && (!dynamic || clear(end_pt, cur_node->time))) {
       // cout << "[Astar]:---------------------- " << use_node_num_ << endl;
       // cout << "use node num: " << use_node_num_ << endl;
       // cout << "iter num: " << iter_num_ << endl;
@@ -92,8 +104,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
       return REACH_END;
     }
 
-    /* ---------- pop node and add to close set ---------- */
-    open_set_.pop();
+    /* ---------- add to close set ---------- */
     cur_node->node_state = IN_CLOSE_SET;
     iter_num_ += 1;
 
@@ -119,12 +130,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
 
           /* ---------- check if in feasible space ---------- */
           /* inside map range */
-          if (pro_pos(0) <= origin_(0) || pro_pos(0) >= map_size_3d_(0) || pro_pos(1) <= origin_(1) ||
-              pro_pos(1) >= map_size_3d_(1) || pro_pos(2) <= origin_(2) ||
-              pro_pos(2) >= map_size_3d_(2)) {
-            // cout << "outside map" << endl;
-            continue;
-          }
+          if (!inside(pro_pos)) continue;
 
           /* not in close set */
           Eigen::Vector3i pro_id = posToIndex(pro_pos);
@@ -138,14 +144,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
           }
 
           /* collision free */
-          // double dist = dynamic ?
-          // edt_environment_->evaluateCoarseEDT(pro_pos, cur_node->time + dt) :
-          //                         edt_environment_->evaluateCoarseEDT(pro_pos,
-          //                         -1.0);
-          double dist = edt_environment_->evaluateCoarseEDT(pro_pos, -1.0);
-          if (dist <= margin_) {
-            continue;
-          }
+          if (!clear(pro_pos, pro_t)) continue;
 
           /* ---------- compute cost ---------- */
           double tmp_g_score, tmp_f_score;
@@ -153,8 +152,8 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
           tmp_f_score = tmp_g_score + lambda_heu_ * getEuclHeu(pro_pos, end_pt);
 
           if (pro_node == NULL) {
-            if (use_node_num_ >= allocate_num_) return NO_PATH;
-            pro_node = path_node_pool_[use_node_num_];
+            if (size_t(use_node_num_) >= path_node_pool_.size()) return NO_PATH;
+            pro_node = &path_node_pool_[use_node_num_];
             pro_node->index = pro_id;
             pro_node->position = pro_pos;
             pro_node->f_score = tmp_f_score;
@@ -181,6 +180,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
               pro_node->g_score = tmp_g_score;
               pro_node->parent = cur_node;
               if (dynamic) pro_node->time = pro_t;
+              open_set_.push(pro_node);
             }
           } else {
             cout << "error type in searching: " << pro_node->node_state << endl;
@@ -256,14 +256,14 @@ void Astar::init() {
   cout << "origin_: " << origin_.transpose() << endl;
   cout << "map size: " << map_size_3d_.transpose() << endl;
 
-  /* ---------- pre-allocated node ---------- */
-  path_node_pool_.resize(allocate_num_);
-  for (int i = 0; i < allocate_num_; ++i) {
-    path_node_pool_[i] = new Node;
+  // Reinitializing a map must drop all references to the last search.
+  // Keep the same contiguous storage when the pool size is unchanged.
+  reset();
+  const size_t count = std::max(0, allocate_num_);
+  if (path_node_pool_.size() != count) {
+    path_node_pool_.clear();
+    path_node_pool_.resize(count);
   }
-
-  use_node_num_ = 0;
-  iter_num_ = 0;
 }
 
 void Astar::setEnvironment(const EDTEnvironment::Ptr& env) {
@@ -274,11 +274,11 @@ void Astar::reset() {
   expanded_nodes_.clear();
   path_nodes_.clear();
 
-  std::priority_queue<NodePtr, std::vector<NodePtr>, NodeComparator0> empty_queue;
-  open_set_.swap(empty_queue);
+  open_set_.clear();
+  has_path_ = false;
 
   for (int i = 0; i < use_node_num_; ++i) {
-    NodePtr node = path_node_pool_[i];
+    NodePtr node = &path_node_pool_[i];
     node->parent = NULL;
     node->node_state = NOT_EXPAND;
   }
@@ -289,7 +289,8 @@ void Astar::reset() {
 
 std::vector<NodePtr> Astar::getVisitedNodes() {
   vector<NodePtr> visited;
-  visited.assign(path_node_pool_.begin(), path_node_pool_.begin() + use_node_num_);
+  visited.reserve(use_node_num_);
+  for (int i = 0; i < use_node_num_; ++i) visited.push_back(&path_node_pool_[i]);
   return visited;
 }
 

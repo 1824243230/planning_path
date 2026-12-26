@@ -42,8 +42,9 @@ bool RayLayers::scan(Vec sensor, const std::vector<Eigen::Vector3d>& points,
     if(cell.x()<0||cell.y()<0||cell.x()>=g.nx||cell.y()>=g.ny) return;
     const size_t id=cell.y()*g.nx+cell.x();
     if(code==3) {
-      auto entry=endpoints_.try_emplace(id,Hit{p,direction});
-      if(!entry.second)entry.first->second.point=p;
+      // The surface point and the direction used to clear it must come
+      // from the same measurement, even after viewing a cell from a turn.
+      endpoints_.insert_or_assign(id,Hit{p,direction});
     }
     if(code==1 && g.cells[id]==1) {
       const auto it=endpoints_.find(id);
@@ -114,12 +115,21 @@ bool RayLayers::visibleFree(Vec p) const {
 
 Grid RayLayers::inflated(double radius) const {
   Grid out=grid_;
+  expandObstacles(radius,out.cells);
+  return out;
+}
+
+void RayLayers::inflateCells(double radius, std::vector<char>& cells) const {
+  cells=grid_.cells;
+  expandObstacles(radius,cells);
+}
+
+void RayLayers::expandObstacles(double radius, std::vector<char>& cells) const {
   const int n=std::ceil(radius/grid_.resolution);
   for(int y=0;y<grid_.ny;++y)
     for(int x=0;x<grid_.nx;++x) if(grid_.at(x,y)==1)
       for(int j=std::max(0,y-n);j<=std::min(y+n,grid_.ny-1);++j)
         for(int i=std::max(0,x-n);i<=std::min(x+n,grid_.nx-1);++i)
-          if((i-x)*(i-x)+(j-y)*(j-y)<=n*n) out.cells[j*grid_.nx+i]=1;
-  return out;
+          if((i-x)*(i-x)+(j-y)*(j-y)<=n*n) cells[j*grid_.nx+i]=1;
 }
 }  // namespace tgh

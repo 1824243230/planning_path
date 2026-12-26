@@ -9,6 +9,37 @@ using fast_planner::KinodynamicAstar2D;
 using fast_planner::NonUniformBspline;
 using Path = std::vector<Vector3d>;
 
+TEST(LegacyPrediction, rejects_incomplete_data_then_recovers) {
+  ros::NodeHandle nh("~prediction_test");
+  nh.setParam("prediction/obj_num",1);
+  fast_planner::ObjPredictor predictor(nh);
+  predictor.init();
+  auto marker=boost::make_shared<visualization_msgs::Marker>();
+  marker->scale.x=marker->scale.y=1.;
+  for(double z:{0.,-1.,std::numeric_limits<double>::quiet_NaN()}) {
+    marker->scale.z=z;
+    predictor.markerCallback(marker);
+    ASSERT_TRUE(predictor.marker_sub_);
+    EXPECT_FALSE(predictor.scale_init_.front());
+  }
+  marker->scale.z=1.;
+  marker->action=visualization_msgs::Marker::DELETE;
+  predictor.markerCallback(marker);
+  ASSERT_TRUE(predictor.marker_sub_);
+  marker->action=visualization_msgs::Marker::ADD;
+  predictor.markerCallback(marker);
+  ASSERT_TRUE(predictor.scale_init_.front());
+  fast_planner::EDTEnvironment field;
+  field.setObjPrediction(predictor.getPredictionTraj());
+  field.setObjScale(predictor.getObjScale());
+  auto& history=predictor.obj_histories_.front()->history_;
+  for(double t:{1.,1.,2.}) {
+    history.emplace_back(t,0.,0.,t);
+    predictor.predictConstVel();
+    EXPECT_DOUBLE_EQ(t==2. ? 2.5 : 0.,field.minDistToAllBox(Vector3d::Zero(),3.));
+  }
+}
+
 TEST(LegacySampling, ShortShotAndTriangularBraking) {
   KinodynamicAstar2D planner;
   planner.allocate_num_ = 0;
@@ -241,6 +272,21 @@ class Legacy : public testing::Test {
 class LegacyCMU : public Legacy {
   bool useSpline() const override { return false; }
 };
+
+TEST_F(Legacy, grid_reinitialization_drops_old_paths_and_reuses_nodes) {
+  auto& grid=*topo().astar2D_path_finder_;
+  const Vector3d start(.05,.05,0.), goal(1.05,.05,0.);
+  grid.init();
+  ASSERT_EQ(grid.REACH_END,grid.search(start,goal,.2));
+  ASSERT_FALSE(grid.getVisitedNodes().empty());
+  const auto* first=grid.getVisitedNodes().front();
+  grid.init();
+  EXPECT_TRUE(grid.getPath().empty());
+  EXPECT_TRUE(grid.getVisitedNodes().empty());
+  ASSERT_EQ(grid.REACH_END,grid.search(start,goal,.2));
+  ASSERT_FALSE(grid.getVisitedNodes().empty());
+  EXPECT_EQ(first,grid.getVisitedNodes().front());
+}
 
 TEST_F(Legacy, legacy_best) {
   // A small detour starts sideways and costs 0.1 m less in distance.

@@ -6,6 +6,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
 class Statistics(unittest.TestCase):
+    def test_latency_breakdown_uses_only_measured_stages(self):
+        from summarize_trials import aggregate
+        row = dict(arrived=True, collision=False, time_s=10., reason='')
+        out = aggregate([dict(row, latency_ms=[180.]),
+                         dict(row, latency_ms=[90., 100.], decision_to_start_ms=[64., 65.],
+                              start_to_active_ms=[-1., 8.])], 60)
+        self.assertEqual(out['latency_ms']['p95'], 180.)
+        self.assertEqual(out['decision_to_start_ms']['p95'], 65.)
+        self.assertEqual(out['start_to_active_ms']['p50'], -1.)
+        self.assertIsNone(out['input_to_launch_ms']['p95'])
+
     def test_match_the_seed_even_when_one_corridor_rejects_it(self):
         from score_trial import diagnostics
         from summarize_trials import compare

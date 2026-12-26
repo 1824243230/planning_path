@@ -6,23 +6,6 @@ using namespace Eigen;
 
 namespace fast_planner {
 
-/**
- * @brief Astar2D 析构函数
- *
- * path_node_pool_ 中的节点在 init() 中通过 new Node 创建，
- * 因此析构时需要逐个 delete，防止内存泄漏。
- */
-Astar2D::~Astar2D() {
-
-  // 遍历预先分配的所有节点
-  for (int i = 0; i < allocate_num_; ++i) {
-
-    // 释放 Node 内存
-    delete path_node_pool_[i];
-  }
-}
-
-
 // TODO: 把 z 限制住
 // 当前虽然类名为 Astar2D，很多数据结构依然使用 Vector3d。
 // 后面的邻居扩展中 dz 固定为 0，因此实际上进行的是二维搜索。
@@ -51,12 +34,30 @@ int Astar2D::search(
    * 1. 初始化起点
    * ========================================================== */
 
-  // 保存当前搜索所使用的障碍物安全距离
-  if (path_node_pool_.empty() || (dynamic && !(time_resolution_ > 0.))) return NO_PATH;
+  if (use_node_num_ > 0) reset();
+  // The default -1 is a static EDT sentinel. For relative predictions,
+  // anchor the whole search at zero so the first edge arrives at t=1.
+  if (dynamic && time_start == -1.) time_start = 0.;
+  if (path_node_pool_.empty() || !(resolution_ > 0.) || !std::isfinite(resolution_) ||
+      (dynamic && (!(time_resolution_ > 0.) || !std::isfinite(time_resolution_) ||
+                   !std::isfinite(time_start) || time_start < 0.))) return NO_PATH;
+  // getMapRegion 返回原点和尺寸。二维搜索只约束平面内的坐标。
+  const Vector3d upper = origin_ + map_size_3d_;
+  auto inside = [&](const Vector3d& p) {
+    return p.x() > origin_.x() && p.x() < upper.x() &&
+           p.y() > origin_.y() && p.y() < upper.y();
+  };
+  if (!start_pt.allFinite() || !end_pt.allFinite() || !inside(start_pt) || !inside(end_pt))
+    return NO_PATH;
   margin_ = margin;
+  // 起终点相邻时可能直接成功，不能跳过端点的净距检查。
+  auto clear = [&](Vector3d p, double time) {
+    return edt_environment_->evaluateCoarseEDT(p, dynamic ? time : -1., true) > margin_;
+  };
+  if (!clear(start_pt, time_start) || (!dynamic && !clear(end_pt, 0.))) return NO_PATH;
 
   // 从预先申请好的节点池中取第一个节点，作为起点节点
-  NodePtr cur_node = path_node_pool_[0];
+  NodePtr cur_node = &path_node_pool_[0];
 
   // 起点没有父节点
   cur_node->parent = NULL;
@@ -165,20 +166,11 @@ int Astar2D::search(
    * 3. A* 主搜索循环
    * ========================================================== */
 
-  while (!open_set_.empty()) {
+  while ((cur_node = open_set_.pop())) {
 
     /* --------------------------------------------------------
      * 3.1 从 OPEN SET 中取得当前最优节点
      * -------------------------------------------------------- */
-
-    /**
-     * open_set_ 是 priority_queue。
-     *
-     * NodeComparator0 控制优先级，
-     * 正常情况下 top() 返回 f_score 最优的节点。
-     */
-    cur_node = open_set_.top();
-
 
     /* --------------------------------------------------------
      * 3.2 判断是否已经到达终点
@@ -200,7 +192,7 @@ int Astar2D::search(
 
 
     // 如果已经到达终点附近
-    if (reach_end) {
+    if (reach_end && (!dynamic || clear(end_pt, cur_node->time))) {
 
       // 保存当前节点作为终止节点
       terminate_node = cur_node;
@@ -229,9 +221,6 @@ int Astar2D::search(
     /* --------------------------------------------------------
      * 3.3 当前节点从 OPEN SET 移到 CLOSE SET
      * -------------------------------------------------------- */
-
-    // 从 OPEN 优先队列中删除当前最优节点
-    open_set_.pop();
 
     // 标记当前节点已经正式扩展过
     cur_node->node_state = IN_CLOSE_SET;
@@ -343,21 +332,7 @@ int Astar2D::search(
            *
            * z 判断已经被注释掉。
            */
-          if (pro_pos(0) <= origin_(0) ||
-              pro_pos(0) >= map_size_3d_(0) ||
-
-              pro_pos(1) <= origin_(1) ||
-              pro_pos(1) >= map_size_3d_(1)
-
-              // z 方向边界判断被关闭
-              // || pro_pos(2) <= origin_(2)
-              // || pro_pos(2) >= map_size_3d_(2)
-
-          ) {
-
-            // 候选节点超出地图范围
-            continue;
-          }
+          if (!inside(pro_pos)) continue;
 
 
 
@@ -413,30 +388,7 @@ int Astar2D::search(
            *
            * 查询 pro_pos 到最近障碍物的欧氏距离。
            */
-          double dist =
-              edt_environment_
-                  ->evaluateCoarseEDT(
-                      pro_pos,
-                      -1.0,
-                      1);
-
-
-          /**
-           * 如果：
-           *
-           *     距离障碍物 <= margin_
-           *
-           * 说明：
-           *
-           * 1. 位于障碍物中
-           * 或
-           * 2. 距离障碍物太近
-           *
-           * 因此认为不可通行。
-           */
-          if (dist <= margin_) {
-            continue;
-          }
+          if (!clear(pro_pos, pro_t)) continue;
 
 
 
@@ -496,10 +448,8 @@ int Astar2D::search(
              * 从预先申请的节点池中
              * 取一个还没有使用的 Node。
              */
-            if (use_node_num_ >= allocate_num_) return NO_PATH;
-            pro_node =
-                path_node_pool_[
-                    use_node_num_];
+            if (size_t(use_node_num_) >= path_node_pool_.size()) return NO_PATH;
+            pro_node = &path_node_pool_[use_node_num_];
 
 
             // 保存离散栅格索引
@@ -627,19 +577,8 @@ int Astar2D::search(
               // 动态搜索情况下更新时间
               if (dynamic) pro_node->time = pro_t;
 
-              /**
-               * ⚠ 注意：
-               *
-               * 这里修改了 pro_node->f_score，
-               * 但没有重新执行：
-               *
-               *     open_set_.push(pro_node)
-               *
-               * std::priority_queue 不会因为
-               * 指针对象内部 f_score 修改而自动重排。
-               *
-               * 这是一个值得检查的地方。
-               */
+              // 按更新后的代价重新入队，旧记录由 pop() 丢弃。
+              open_set_.push(pro_node);
             }
           }
 
@@ -997,42 +936,14 @@ void Astar2D::init() {
 
 
 
-  /* ==========================================================
-   * 2. 提前申请 A* 节点池
-   * ========================================================== */
-
-  /**
-   * vector 中预留：
-   *
-   * allocate_num_
-   *
-   * 个 NodePtr。
-   */
-  path_node_pool_
-      .resize(
-          allocate_num_);
-
-
-  /**
-   * 一次性创建所有 Node。
-   *
-   * 后面 search() 中不频繁 new，
-   * 而直接从 node pool 中获取。
-   */
-  for (int i = 0;
-       i < allocate_num_;
-       ++i) {
-
-    path_node_pool_[i] =
-        new Node;
+  // Reinitializing a map must drop all references to the last search.
+  // Keep the same contiguous storage when the pool size is unchanged.
+  reset();
+  const size_t count = std::max(0, allocate_num_);
+  if (path_node_pool_.size() != count) {
+    path_node_pool_.clear();
+    path_node_pool_.resize(count);
   }
-
-
-  // 当前尚未使用节点
-  use_node_num_ = 0;
-
-  // 搜索循环次数清零
-  iter_num_ = 0;
 }
 
 
@@ -1065,22 +976,8 @@ void Astar2D::reset() {
 
 
 
-  /**
-   * std::priority_queue 没有 clear()。
-   *
-   * 所以创建一个空队列，
-   * 再 swap，
-   * 达到清空 OPEN SET 的目的。
-   */
-  std::priority_queue<
-      NodePtr,
-      std::vector<NodePtr>,
-      NodeComparator0>
-      empty_queue;
-
-
-  open_set_.swap(
-      empty_queue);
+  open_set_.clear();
+  has_path_ = false;
 
 
 
@@ -1091,8 +988,7 @@ void Astar2D::reset() {
        i < use_node_num_;
        ++i) {
 
-    NodePtr node =
-        path_node_pool_[i];
+    NodePtr node = &path_node_pool_[i];
 
 
     // 删除上一轮搜索的父节点关系
@@ -1122,9 +1018,8 @@ std::vector<NodePtr>
 Astar2D::getVisitedNodes() {
 
   vector<NodePtr> visited;
-
-
-  visited.assign(path_node_pool_.begin(), path_node_pool_.begin() + use_node_num_);
+  visited.reserve(use_node_num_);
+  for (int i = 0; i < use_node_num_; ++i) visited.push_back(&path_node_pool_[i]);
   return visited;
 }
 

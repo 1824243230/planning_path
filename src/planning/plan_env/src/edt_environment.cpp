@@ -47,6 +47,7 @@ void EDTEnvironment::setObjScale(ObjScale scale) {
 double EDTEnvironment::distToBox(int idx, const Eigen::Vector3d& pos, const double& time) {
   // Eigen::Vector3d pos_box = obj_prediction_->at(idx).evaluate(time);
   Eigen::Vector3d pos_box = obj_prediction_->at(idx).evaluateConstVel(time);
+  if (!pos_box.allFinite()) return 0.;
 
   Eigen::Vector3d box_max = pos_box + 0.5 * obj_scale_->at(idx);
   Eigen::Vector3d box_min = pos_box - 0.5 * obj_scale_->at(idx);
@@ -62,8 +63,15 @@ double EDTEnvironment::distToBox(int idx, const Eigen::Vector3d& pos, const doub
 }
 
 double EDTEnvironment::minDistToAllBox(const Eigen::Vector3d& pos, const double& time) {
+  // The predictor publishes trajectories and dimensions separately. Until
+  // both are complete a dynamic query cannot certify positive clearance.
+  if (!obj_prediction_ || !obj_scale_ || obj_prediction_->size() != obj_scale_->size() ||
+      !pos.allFinite() || !std::isfinite(time)) return 0.;
   double dist = 10000000.0;
-  for (int i = 0; i < obj_prediction_->size(); i++) {
+  for (size_t i = 0; i < obj_prediction_->size(); i++) {
+    const auto& scale = (*obj_scale_)[i];
+    if (!(*obj_prediction_)[i].valid() || !scale.allFinite() || (scale.array() <= 0.).any())
+      return 0.;
     double di = distToBox(i, pos, time);
     if (di < dist) dist = di;
   }

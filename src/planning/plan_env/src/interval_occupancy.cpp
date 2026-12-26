@@ -74,6 +74,8 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
   const double r=b.hidden_min_radius, h=g.resolution;
   const int range=r>0 && r<=b.hidden_radius && r<h*100 ? int(std::ceil(r/h))+1 : 0;
   std::vector<int> observed(g.cells.size(),-1);
+  // One empty row on either side simplifies the boundary test below.
+  std::vector<char> free_rows(g.ny+2,0);
   // Link this scan's representatives within each cell, without allocating
   // separate containers for every map cell or copying the sample points.
   std::vector<int> previous(range?g.beam_samples.size():0,-1);
@@ -81,7 +83,9 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
     const auto& p=g.beam_samples[k];
     if(!p.allFinite())continue;
     auto id=((p-g.origin)/h).array().floor().cast<int>().eval();
-    if(g.at(id.x(),id.y())<0)continue;
+    const int state=g.at(id.x(),id.y());
+    if(state<0)continue;
+    if(state==0)free_rows[id.y()+1]=1;
     int& head=observed[id.y()*g.nx+id.x()];
     if(range)previous[k]=head;
     head=int(k);
@@ -162,6 +166,16 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
     if(rows_[y].size()==run_begin)walls_.resize(wall_begin);
   };
   for(int y=0;y<g.ny;++y) {
+    // Without a fresh free cell on this row or an adjacent row, no
+    // interface can emit a front. Historical free and unknown cells
+    // then form one unknown run unless a wall interrupts it.
+    if(g.current_scan && !free_rows[y] && !free_rows[y+1] && !free_rows[y+2]) {
+      const auto row=g.cells.begin()+size_t(y)*g.nx;
+      if(std::all_of(row,row+g.nx,[](char v){return v==0 || v==char(-1);})) {
+        rows_[y].push_back({g.origin+h*Vec(0,y),g.origin+h*Vec(g.nx,y+1),true,false,0});
+        continue;
+      }
+    }
     for(int x=0;x<g.nx;) {
       const int v=visible(x,y);
       if(!v){++x;continue;}

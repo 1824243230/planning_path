@@ -201,7 +201,7 @@ private:
    * 2. 提高搜索速度
    * 3. 减少内存碎片
    */
-  vector<NodePtr> path_node_pool_;
+  vector<Node> path_node_pool_;
 
 
   /**
@@ -217,7 +217,7 @@ private:
    *
    * 表示节点池已经使用了 3500 个节点。
    */
-  int use_node_num_;
+  int use_node_num_ = 0;
 
 
   /**
@@ -228,7 +228,7 @@ private:
    *
    * 可以用于统计搜索效率。
    */
-  int iter_num_;
+  int iter_num_ = 0;
 
 
   /**
@@ -270,16 +270,9 @@ private:
    * 最优的节点。
    *
    * priority_queue 默认是“大顶堆”，
-   * 但这里通过 NodeComparator0 控制节点排序方式。
-   *
-   * 是否是 f 最小优先，
-   * 需要查看 NodeComparator0 的定义。
+   * GridOpenSet 按入队时的 f 排序，跳过更新前的旧记录。
    */
-  std::priority_queue<
-      NodePtr,
-      std::vector<NodePtr>,
-      NodeComparator0>
-      open_set_;
+  GridOpenSet open_set_;
 
 
   /**
@@ -404,7 +397,7 @@ private:
    *
    * 放入 path_node_pool_。
    */
-  int allocate_num_;
+  int allocate_num_ = 0;
 
 
   /**
@@ -697,17 +690,9 @@ public:
    *
    * 当前为空。
    */
-  Astar2D(){};
-
-
-  /**
-   * @brief 析构函数
-   *
-   * 一般负责释放节点池中的内存。
-   *
-   * 具体实现需要查看 .cpp。
-   */
-  ~Astar2D();
+  Astar2D() = default;
+  Astar2D(const Astar2D&) = delete;
+  Astar2D& operator=(const Astar2D&) = delete;
 
 
 
@@ -795,7 +780,7 @@ public:
    *        是否进行动态环境搜索
    *
    * @param time_start
-   *        搜索起始时间
+   *        动态搜索的非负起始时间，默认值 -1 表示从相对时间 0 开始
    *
    * @return
    *
