@@ -61,6 +61,8 @@ public:
   bool isVoronoiWithDisThr(int x, int y, float disThreSqLow, float disThreSqHight) const;
   //! checks whether the specficied location is occupied
   bool isOccupied(int x, int y) const;
+  //! Static map only, excluding transient obstacles from exchangeObstacles().
+  bool isStaticOccupied(int x, int y) const { return gridMap[x][y]; }
   //! write the current distance map and voronoi diagram as ppm file
   void visualize(const char* filename = "result.ppm");
 

@@ -50,6 +50,9 @@ TEST(GraphSearch, ReturnsGeometryOfCheapestParallelEdge) {
 // Check the legacy state independently of the public trial result.
 struct TrialState {
   static void clearGraph(VoronoiLayer& layer) { layer.gvg_->getGraphs().clear(); }
+  static void costmap(VoronoiLayer& layer, const nav_msgs::OccupancyGrid::ConstPtr& msg) {
+    layer.costmapCB(msg);
+  }
 
   static void checkLegacy(VoronoiLayer& layer) {
     const Eigen::Vector3d start(-3., 0., 0.), goal(-2., 1., 0.);
@@ -117,6 +120,45 @@ TEST(TrialPlan, ResizedEmptyMapReplacesPreviousDistances) {
   ASSERT_TRUE(layer.update_by_occupancy_map(cells, 100, 120));
   EXPECT_NEAR(4.9, layer.getESDF(50, 60), 1e-6);
   EXPECT_FALSE(layer.update_by_occupancy_map(cells, 100, 120));
+}
+
+TEST(TrialPlan, MixedOccupancySourcesShareChangesAcrossResize) {
+  ros::NodeHandle nh("~");
+  VoronoiLayer layer(nh);
+  constexpr int w = 120, h = 100;
+  constexpr int first = 40 * w + 50, second = 50 * w + 60;
+  std::vector<char> cells(w * h, 0);
+  cells[first] = 1;
+  cells[second] = -1;
+  ASSERT_TRUE(layer.update_by_occupancy_map(cells, w, h));
+  EXPECT_EQ(0., layer.getESDF(first));
+  EXPECT_GT(layer.getESDF(second), 0.);
+  cells[second] = 0;
+  EXPECT_FALSE(layer.update_by_occupancy_map(cells, w, h));
+
+  auto msg = boost::make_shared<nav_msgs::OccupancyGrid>();
+  msg->info.width = w;
+  msg->info.height = h;
+  msg->data.resize(w * h, 0);
+  msg->data[first] = 1;
+  msg->data[second] = -1;
+  TrialState::costmap(layer, msg);
+  EXPECT_GT(layer.getESDF(first), 0.);
+  EXPECT_EQ(0., layer.getESDF(second));
+  cells[first] = 0;
+  cells[second] = 1;
+  EXPECT_FALSE(layer.update_by_occupancy_map(cells, w, h));
+
+  // Keep the same number of cells, but change the stride and input type.
+  msg->info.width = h;
+  msg->info.height = w;
+  TrialState::costmap(layer, msg);
+  EXPECT_EQ(0., layer.getESDF(second % h, second / h));
+  EXPECT_GT(layer.getESDF(60, 50), 0.);
+  EXPECT_FALSE(layer.update_by_occupancy_map(cells, h, w));
+  cells[second] = 0;
+  EXPECT_TRUE(layer.update_by_occupancy_map(cells, h, w));
+  EXPECT_GT(layer.getESDF(second), 0.);
 }
 
 TEST(TrialPlan, LegacyPublicationAndHistory) {

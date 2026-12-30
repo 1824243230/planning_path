@@ -40,6 +40,11 @@ class Occupancy {
     size_t begin=SIZE_MAX,end=0;
   };
   double detour(Run& run,int axis,double travel);
+  // Integral image of tiles containing walls or unknown cells. A zero
+  // rectangle lets the narrow phase skip every static run in that area.
+  bool hasRuns(double left,double right,int first,int last) const;
+  int stride_=0;
+  std::vector<int> tiles_;
   std::vector<Wall> walls_;
   std::vector<Range> directions_;
   std::vector<Turn> turns_;

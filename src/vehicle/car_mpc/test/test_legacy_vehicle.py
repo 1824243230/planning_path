@@ -9,7 +9,7 @@ import rostest
 from car_msgs.msg import CarCmd
 from gazebo_msgs.msg import ModelState, ModelStates
 from geometry_msgs.msg import Point, Pose, Twist
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, Path
 from plan_manage.msg import Bspline
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Empty
@@ -86,6 +86,50 @@ class LegacyVehicle(unittest.TestCase):
         self.ticks(4)
         self.assertTrue(self.commands and self.twists)
         self.assertGreater(self.commands[-1].a, 0.)
+
+    def test_visualization_accepts_late_subscribers_independently(self):
+        def listen(topic):
+            received = []
+            sub = rospy.Subscriber('/car_mpc/' + topic, Path, received.append)
+            self.addCleanup(sub.unregister)
+            deadline = time.monotonic() + 3
+            while not sub.get_num_connections():
+                self.assertLess(time.monotonic(), deadline, topic)
+                time.sleep(.01)
+            return received
+
+        self.ticks(2)
+        origin = self.odom[-1].pose.pose.position
+        # A half-second reference is shorter than the 30-step MPC horizon.
+        plan = Bspline(order=3, traj_id=2, start_time=self.odom[-1].header.stamp,
+                       yaw_pts=[0.] * 8, yaw_dt=.1, knots=[.1*(i-3) for i in range(12)],
+                       pos_pts=[Point(x=origin.x+.02*(i-1), y=origin.y) for i in range(8)])
+        previous = len(self.commands)
+        self.plans.publish(plan)
+        time.sleep(.05)
+        self.ticks(3)
+        self.assertGreater(len(self.commands), previous)
+
+        predicted = listen('mpc_path_pred')
+        self.ticks(3)
+        self.assertTrue(predicted)
+        raw = listen('mpc_path_ref')
+        reference = listen('mpc_path_ref_new')
+        self.ticks(3)
+        for paths in (raw, reference, predicted):
+            self.assertTrue(paths)
+            self.assertEqual(paths[-1].header.frame_id, 'world')
+            self.assertEqual(len(paths[-1].poses), 30)
+            for pose in paths[-1].poses:
+                point = pose.pose.position
+                self.assertTrue(math.isfinite(point.x) and math.isfinite(point.y))
+                self.assertEqual(point.z, -.5)
+        for path in (raw[-1], reference[-1]):
+            points = [pose.pose.position for pose in path.poses]
+            self.assertAlmostEqual(points[1].x - points[0].x, .006)
+            self.assertAlmostEqual(points[-1].x, origin.x + .1)
+            self.assertAlmostEqual(points[-1].y, origin.y)
+            self.assertEqual(points[-1], points[-2])
 
 
 if __name__ == '__main__':

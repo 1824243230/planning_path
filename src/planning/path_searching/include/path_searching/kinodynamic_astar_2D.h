@@ -69,7 +69,9 @@ class KinodynamicAstar2D {
   double estimateHeuristic(const State& state, const State& goal) const;
   State propagate(const Segment& edge, double t) const;
   bool clear(const State& state, double time) const;
-  bool feasible(const Segment& edge, double time) const;
+  int sampleCount(const Segment& edge) const;
+  bool clearSamples(const Segment& edge, double time, int count, const State& end) const;
+  bool feasible(const Segment& edge, double time, State* end = nullptr) const;
   bool connect(const PathNode& node, const State& goal, int direction,
                std::vector<Segment>& shot) const;
   void retrievePath(const PathNode& node, const std::vector<Segment>& shot);

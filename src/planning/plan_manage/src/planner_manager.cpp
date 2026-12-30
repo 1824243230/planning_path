@@ -23,6 +23,7 @@
 
 
 
+#include <algorithm>
 #include <filesystem>
 #include <plan_manage/planner_manager.h>
 #include <thread>
@@ -393,20 +394,16 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
     cout << "[kino replan]: kinodynamic search success. -------------init--------" << endl;
   }
 
-  auto visitedNodes = kino_path_finder_->getVisitedNodes();
-  vector<Eigen::Vector3d> visited_nodes;
-  for(const auto & node : visitedNodes)
-  {
-    if(only2D_)
-    {
-      visited_nodes.push_back(Eigen::Vector3d(node->state(0), node->state(1), start_pt(2)));
-    }
+  const auto visitedNodes = kino_path_finder_->getVisitedNodes();
+  auto& visited = plan_data_.visited_nodes;
+  visited.clear();
+  visited.reserve(visitedNodes.size());
+  for (const auto* node : visitedNodes) {
+    if (only2D_)
+      visited.emplace_back(node->state(0), node->state(1), start_pt(2));
     else
-    {
-      visited_nodes.push_back(node->state.head(3));
-    }
+      visited.emplace_back(node->state.head(3));
   }
-  plan_data_.visited_nodes = visited_nodes;
   plan_data_.search_tree = kino_path_finder_->getSearchTree();
   double delta_t_geo = 0.1;
   plan_data_.kino_path_ = kino_path_finder_->getKinoTraj(delta_t_geo);
@@ -439,147 +436,47 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   Eigen::MatrixXd ctrl_pts;
   NonUniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
   if (ctrl_pts.rows() < 4 || !ctrl_pts.allFinite()) return false;
-  NonUniformBspline init(ctrl_pts, 3, ts);
-  if(save_info_) { saveBsplineInfo(init, "init"); }
-  if(save_info_) { saveGeoPathInfo(plan_data_.kino_path_, "geo", delta_t_geo); }
-  if(save_info_) { savePointsToFile(point_set, src_file + "path_sample.txt"); }
-  local_data_.position_traj_tmp_ = init;
-  //下面计算一下，开始和结尾两个控制点的连线方向是不是和规划的一样
-  // std::cout << "ctrl_pts:\n" << ctrl_pts.matrix() << std::endl;
-  int ctrl_pts_num = ctrl_pts.rows();
-  double dx1 = ctrl_pts(1, 0) - ctrl_pts(0, 0), dy1 = ctrl_pts(1, 1) - ctrl_pts(0, 1);
-  double dx2 = ctrl_pts(ctrl_pts_num - 1, 0) - ctrl_pts(ctrl_pts_num - 2, 0), dy2 = ctrl_pts(ctrl_pts_num - 1, 1) - ctrl_pts(ctrl_pts_num - 2, 1);
-  // Eigen::Vector2d vec1 = ();
-  double ctrl_pts_yaw_start = atan2(dy1, dx1), ctrl_pts_yaw_end= atan2(dy2, dx2);
-  double error_yaw_start = Mod2Pi((ctrl_pts_yaw_start - start_yaw(0))), error_yaw_end = Mod2Pi((ctrl_pts_yaw_end - end_yaw(0)));
-  // std::cout << "plan start yaw by vel:" << atan2(start_vel(1), start_vel(0)) << std::endl;
-  // std::cout << "plan start yaw: " << start_yaw(0) << ", ctrl_pts_yaw_start: " << ctrl_pts_yaw_start << ", error: " << error_yaw_start << std::endl; 
-  // std::cout << "plan end   yaw: " << end_yaw(0)   << ", ctrl_pts_yaw_end:   " << ctrl_pts_yaw_end   << ", error: " << error_yaw_end << std::endl; 
-  // if(abs(error_yaw_start) * 57.3 > 20)
-  // {
-  //   ROS_ERROR("start yaw plan error!");
-  //   // std::cout << "The start_end_derivatives yaw is: " << atan2(start_end_derivatives[0](1), start_end_derivatives[0](0)) << std::endl;
-  // }
-  // if(abs(error_yaw_end) * 57.3 > 20)
-  // {
-  //   ROS_ERROR("end yaw plan error!");
-  //   // std::cout << "The start_end_derivatives yaw is: " << atan2(start_end_derivatives[1](1), start_end_derivatives[1](0)) << std::endl;
-  // }
+  if (save_info_) {
+    NonUniformBspline init(ctrl_pts, 3, ts);
+    saveBsplineInfo(init, "init");
+    saveGeoPathInfo(plan_data_.kino_path_, "geo", delta_t_geo);
+    savePointsToFile(point_set, src_file + "path_sample.txt");
 
-  double duration_init = init.getTimeSum();
-
-
-  int cost_function = BsplineOptimizer::NORMAL_PHASE;
-
-  ros::Time opt_t1, opt_t2, opt_t3, opt_t4, opt_t5, opt_t6;
-  opt_t1 = ros::Time::now();
-  auto ctrl_pts_before = ctrl_pts;
-  if(only2D_)
-    ctrl_pts = bspline_optimizers_[0]->BsplineOptimizeTraj(ctrl_pts, ts, cost_function, 4, 1);
-  else
-    ctrl_pts = bspline_optimizers_[0]->BsplineOptimizeTraj(ctrl_pts, ts, cost_function, 1, 1);
-  opt_t2 = ros::Time::now();
-  // for(int i = 0; i < ctrl_pts.rows(); ++i)
-  // {
-  //   double dis1;
-  //   Eigen::Vector3d grad1;
-  //   edt_environment_->evaluateEDTWithGrad2D(ctrl_pts.row(i), -1, dis1, grad1);
-  //   if(dis1 < 0.3)
-  //     ROS_WARN_STREAM("idx:" << i << ", " << ctrl_pts_before.row(i) << " | " << ctrl_pts.row(i) << ", dis: " << dis1);
-  // }
-  { 
-    auto traj_opt = NonUniformBspline(ctrl_pts, 3, ts);
-    local_data_.position_traj_tmp_ = traj_opt;
-    if(save_info_) saveBsplineInfo(traj_opt, "opt"); 
-  }
-  // Ctrl points yaw constraint
-  // 这里变量的名字需要更换
-  {
-    int cost_function = BsplineOptimizer::NORMAL_PHASE | BsplineOptimizer::CTRLPTYAW;
-    // cost_function &= ~BsplineOptimizer::SMOOTHNESS;
-    auto ctrl_pts_yaw_constr = bspline_optimizers_[4]->BsplineOptimizeTraj(ctrl_pts_before, ts, cost_function, 4, 1);
-    NonUniformBspline traj_yaw_constrin(ctrl_pts_yaw_constr, 3, ts);
-    if(save_info_){ saveBsplineInfo(traj_yaw_constrin, "mid"); }
-    // local_data_.position_traj_tmp_ = traj_yaw_constrin;// 
-    // ctrl_pts = ctrl_pts_yaw_constr;
-    opt_t3 = ros::Time::now();
-    int fix_num_start, fix_num_end;
-    bspline_optimizers_[4]->checkFixInterval(fix_num_start, fix_num_end);
-    // ROS_WARN_STREAM("fix_num: " << fix_num_start << ", " << fix_num_end);
-    fix_num_start = std::max(6, std::min(9, fix_num_start));
-    fix_num_end = std::max(6, std::min(9, fix_num_end));   
-    if (status != KinodynamicAstar2D::REACH_END) {
-      fix_num_end = -1;
-      // cost_function |= BsplineOptimizer::ENDPOINT;
-    }
-    cost_function = BsplineOptimizer::NORMAL_PHASE;
-    cost_function = cost_function | BsplineOptimizer::CTRLPTYAWS2;
-    auto ctrl_pts_yaw_mid = bspline_optimizers_[5]->BsplineOptimizeTraj
-                            (ctrl_pts_yaw_constr, ts, cost_function, 1, 1, fix_num_start, fix_num_end, 0);
-    NonUniformBspline traj_yaw_mid(ctrl_pts_yaw_mid, 3, ts);
-    local_data_.position_traj_tmp_ = traj_yaw_mid;
-    if(save_info_) saveBsplineInfo(traj_yaw_mid, "yaw_constr");
-    ctrl_pts = ctrl_pts_yaw_mid;
-    opt_t4 = ros::Time::now();
-    // for(int i = 0; i < ctrl_pts.rows(); ++i)
-    // {
-    //   double          dist;
-    //   Eigen::Vector3d dist_grad, g_zero(0, 0, 0);
-    //   edt_environment_->evaluateEDTWithGrad2D(ctrl_pts.row(i), -1.0, dist, dist_grad);
-    //   std::cout << edt_environment_->sdf_map_->getDistance2D(static_cast<Eigen::Vector2d>(ctrl_pts.row(i).head(2))) << ", ";
-    //   std::cout << dist << "\n";
-    //   std::cout << "idx:" << i << ", " << ctrl_pts_before.row(i) << " | " << ctrl_pts.row(i) << std::endl;
-    // }
-
+    // The unconstrained fit is only a comparison for the trajectory dump.
+    // Both fits start at the original control points.
+    auto comparison = bspline_optimizers_[0]->BsplineOptimizeTraj(
+        ctrl_pts, ts, BsplineOptimizer::NORMAL_PHASE, only2D_ ? 4 : 1, 1);
+    NonUniformBspline opt(comparison, 3, ts);
+    saveBsplineInfo(opt, "opt");
   }
 
-  // perception
-  {
-    // int cost_function = BsplineOptimizer::PERCEPTION;
-    int cost_function = BsplineOptimizer::NORMAL_PHASE | BsplineOptimizer::PERCEPTION;
-    // cost_function &= ~BsplineOptimizer::FEASIBILITY;
-    auto ctrl_pts_new = bspline_optimizers_[3]->BsplineOptimizeTraj(ctrl_pts, ts, cost_function, 1, 1, -1, -1, 0);   
-    // if(bspline_optimizers_[3]->getFlag() != 0 && bspline_optimizers_[3]->getMidCtrlPt().rows() > 0)
-    // {
-    //   NonUniformBspline traj_perception_mid(bspline_optimizers_[3]->getMidCtrlPt(), 3, ts);
-    //   if(save_info_){saveBsplineInfo(traj_perception_mid, "mid");}    
-    //   local_data_.position_traj_tmp_ = traj_perception_mid;// 使用考虑perception的规划  
-    // }
-
-    NonUniformBspline traj_perception_mid(ctrl_pts_new, 3, ts);
-    plan_data_.block_pts_ = bspline_optimizers_[3]->getPerceptionInfo();    
-    plan_data_.block_pts_[3] = traj_perception_mid.evaluateDeBoorT(plan_data_.block_pts_[3](0));
-    if(save_info_) {saveBsplineInfo(traj_perception_mid, "perception");} 
-    // local_data_.position_traj_tmp_ = traj_perception_mid;//   
-    opt_t5 = ros::Time::now();
-    // cost_function = cost_function | BsplineOptimizer::CTRLPTYAWS3;
-    // auto ctrl_pts_new2 = bspline_optimizers_[6]->BsplineOptimizeTraj(ctrl_pts, ts, cost_function, 1, 1, -1, -1, 0);   
-    opt_t6 = ros::Time::now();
-    // NonUniformBspline traj_perception_mid2(ctrl_pts_new2, 3, ts);
-    // if(save_info_) {saveBsplineInfo(traj_perception_mid2, "mid");}   
-    // local_data_.position_traj_tmp_ = traj_perception_mid2;// 
-    ctrl_pts = ctrl_pts_new;
+  // Constrain control-point headings in two stages, then refine visibility.
+  const int normal = BsplineOptimizer::NORMAL_PHASE;
+  auto constrained = bspline_optimizers_[4]->BsplineOptimizeTraj(
+      ctrl_pts, ts, normal | BsplineOptimizer::CTRLPTYAW, 4, 1);
+  if (save_info_) {
+    NonUniformBspline mid(constrained, 3, ts);
+    saveBsplineInfo(mid, "mid");
   }
-  // std::cout << "Opt time: \n smooth: " << (opt_t2 - opt_t1).toSec() * 1000 << ". \n yawS1: " << (opt_t3 - opt_t2).toSec() * 1000 << 
-  // ". \n yawS2: " << (opt_t4 - opt_t3).toSec() * 1000 << ". \n perception: " << (opt_t5 - opt_t4).toSec() * 1000 << ". \n perception yawS3: " <<
-  // (opt_t6 - opt_t5).toSec() * 1000 << ". " << std::endl;
- 
+  int fix_num_start, fix_num_end;
+  bspline_optimizers_[4]->checkFixInterval(fix_num_start, fix_num_end);
+  fix_num_start = std::clamp(fix_num_start, 6, 9);
+  fix_num_end = status == KinodynamicAstar2D::REACH_END ? std::clamp(fix_num_end, 6, 9) : -1;
+  ctrl_pts = bspline_optimizers_[5]->BsplineOptimizeTraj(
+      constrained, ts, normal | BsplineOptimizer::CTRLPTYAWS2, 1, 1, fix_num_start, fix_num_end, 0);
+  local_data_.position_traj_tmp_.setUniformBspline(ctrl_pts, 3, ts);
+  if (save_info_) saveBsplineInfo(local_data_.position_traj_tmp_, "yaw_constr");
+
+  ctrl_pts = bspline_optimizers_[3]->BsplineOptimizeTraj(
+      ctrl_pts, ts, normal | BsplineOptimizer::PERCEPTION, 1, 1, -1, -1, 0);
+  NonUniformBspline pos(ctrl_pts, 3, ts);
+  plan_data_.block_pts_ = bspline_optimizers_[3]->getPerceptionInfo();
+  plan_data_.block_pts_[3] = pos.evaluateDeBoorT(plan_data_.block_pts_[3](0));
+  if (save_info_) saveBsplineInfo(pos, "perception");
+
   t_opt = (ros::Time::now() - t1).toSec();
   // iterative time adjustment
   t1                    = ros::Time::now();
-  // 生成优化后的Bpline
-  NonUniformBspline pos = NonUniformBspline(ctrl_pts, 3, ts);
-
-
-  // local_data_.position_traj_tmp_ = pos;
-  // double                  tm, tmp;
-  // pos.getTimeSpan(tm, tmp);
-  // std::cout << "BSpline traj points Before Time Reallocate: ------------" << std::endl; 
-  // for (double t = tm; t <= tmp; t += (tmp - tm)/100) {
-  //   Eigen::Vector3d pt = pos.evaluateDeBoor(t);
-  //   std::cout << pt.transpose() << std::endl;
-  // }
-
   double to = pos.getTimeSum();
   pos.setPhysicalLimits(1.05 * pp_.max_vel_, 1.1 * pp_.max_acc_); // 这里要加上一个尺度因子
   bool feasible = pos.checkFeasibility(false);
@@ -1077,49 +974,32 @@ void FastPlannerManager::planYaw(const Eigen::Vector3d& start_yaw, const Eigen::
       // std::cout << yaw_dot_constraints.back() << std::endl;
     }
   }
-  std::vector<double> yaw_dot_desire_curve;
-  string yaw_dot_desire_file = string(src_file + "angle_vel_constr.txt");
-  NonUniformBspline  vel      = local_data_.position_traj_.getDerivative();
-  double t_duration = vel.getTimeSum();
-  for(double t = 0; t < t_duration + 1e-5; t += 0.05)
-  {
-    yaw_dot_desire_curve.push_back(vel.evaluateDeBoorT(t).norm() * tan(60 / 57.3) / 0.6);
+  if (save_info_) {
+    std::vector<double> yaw_dot_desire_curve;
+    auto vel = local_data_.position_traj_.getDerivative();
+    const double t_duration = vel.getTimeSum();
+    for (double t = 0; t < t_duration + 1e-5; t += 0.05)
+      yaw_dot_desire_curve.push_back(vel.evaluateDeBoorT(t).norm() * tan(60 / 57.3) / 0.6);
+    saveVectorToFile(yaw_dot_desire_curve, 0.05, src_file + "angle_vel_constr.txt");
   }
-  if(save_info_) saveVectorToFile(yaw_dot_desire_curve, 0.05, yaw_dot_desire_file);  
 
-  // solve
-  // 使用B样条优化器来进行优化
-  // 但是这个东西，用B样条来优化是没有什么意思的吧？
+  // Keep the smooth fit as a fallback if the rate-constrained solve fails.
+  const int cost = BsplineOptimizer::SMOOTHNESS | BsplineOptimizer::WAYPOINTS;
   bspline_optimizers_[1]->setWaypoints(waypts, waypt_idx);
-  int cost_func = BsplineOptimizer::SMOOTHNESS | BsplineOptimizer::WAYPOINTS;
-  auto yaw_origin = yaw;
-  if(only2D_)
-    yaw           = bspline_optimizers_[1]->BsplineOptimizeTraj(yaw, dt_yaw, cost_func, 4, 1);
-  else
-    yaw           = bspline_optimizers_[1]->BsplineOptimizeTraj(yaw, dt_yaw, cost_func, 1, 1);
-  
-  // std::cout << "ctrl_points_yaw origion:\n" << yaw.matrix().transpose() << std::endl;
-
-  int opt2_succ = false;
-  {
-    bspline_optimizers_[2]->setWaypoints(waypts, waypt_idx);
-    bspline_optimizers_[2]->setYawDotConstrains(yaw_dot_constraints);
-    int cost_func =  BsplineOptimizer::SMOOTHNESS | BsplineOptimizer::WAYPOINTS | BsplineOptimizer::FEASIBILITYYaw;
-    yaw_origin           = bspline_optimizers_[2]->BsplineOptimizeTraj(yaw_origin, dt_yaw, cost_func, 1, 1);
-    
-    opt2_succ = bspline_optimizers_[2]->getFlag();
-    NonUniformBspline yaw_traj_opt2(yaw_origin, 3, dt_yaw);
-    if(save_info_) {saveYawBsplineInfo(yaw_traj_opt2, "opt2");}
-
-    NonUniformBspline yaw_traj_opt1(yaw, 3, dt_yaw);
-    if(save_info_) {saveYawBsplineInfo(yaw_traj_opt1, "opt1");}
+  auto smooth = bspline_optimizers_[1]->BsplineOptimizeTraj(yaw, dt_yaw, cost, only2D_ ? 4 : 1, 1);
+  bspline_optimizers_[2]->setWaypoints(waypts, waypt_idx);
+  bspline_optimizers_[2]->setYawDotConstrains(yaw_dot_constraints);
+  auto constrained = bspline_optimizers_[2]->BsplineOptimizeTraj(
+      yaw, dt_yaw, cost | BsplineOptimizer::FEASIBILITYYaw, 1, 1);
+  if (save_info_) {
+    NonUniformBspline opt2(constrained, 3, dt_yaw), opt1(smooth, 3, dt_yaw);
+    saveYawBsplineInfo(opt2, "opt2");
+    saveYawBsplineInfo(opt1, "opt1");
   }
-
-  // update traj info
-  local_data_.yaw_traj_.setUniformBspline(yaw, 3, dt_yaw);
-  local_data_.yawdot_traj_    = local_data_.yaw_traj_.getDerivative();
+  const auto& selected = bspline_optimizers_[2]->getFlag() ? constrained : smooth;
+  local_data_.yaw_traj_.setUniformBspline(selected, 3, dt_yaw);
+  local_data_.yawdot_traj_ = local_data_.yaw_traj_.getDerivative();
   local_data_.yawdotdot_traj_ = local_data_.yawdot_traj_.getDerivative();
-
 
   vector<double> path_yaw;
   for (int i = 0; i < waypts.size(); ++i) path_yaw.push_back(waypts[i][0]);
@@ -1127,15 +1007,6 @@ void FastPlannerManager::planYaw(const Eigen::Vector3d& start_yaw, const Eigen::
   plan_data_.dt_yaw_      = dt_yaw;
   plan_data_.dt_yaw_path_ = dt_yaw;
 
-  // 这个地方应该不用打开。如果打开的话，虽然yaw角更平滑了，但是其实就跟不上轨迹了？
-  if(opt2_succ != 0)
-  {
-    local_data_.yaw_traj_.setUniformBspline(yaw_origin, 3, dt_yaw);
-    local_data_.yawdot_traj_    = local_data_.yaw_traj_.getDerivative();
-    local_data_.yawdotdot_traj_ = local_data_.yawdot_traj_.getDerivative();
-  }
-
-  // std::cout << "[plan yaw] plan heading: " << (ros::Time::now() - t1).toSec() << ", last yaw: " << last_yaw << ", use FeasYAW: " << opt2_succ << std::endl;
 }
 
 // 将所有的yaw角卡在初始yaw+[-pi, pi]范围内。防止环绕引起的跳变
@@ -1167,26 +1038,28 @@ void FastPlannerManager::saveBsplineInfo(NonUniformBspline& bspline,
 {
   NonUniformBspline bspline_vel = bspline.getDerivative();
   NonUniformBspline bspline_acc = bspline_vel.getDerivative();
-  double delta_t = 0.05;
-  double duration = bspline.getTimeSum();
-  int seg_num = floor(duration / delta_t);
-  delta_t = duration / double(seg_num); 
-  std::vector<Eigen::Vector3d> vecPath(seg_num + 1); 
+  const double duration = bspline.getTimeSum();
+  const int seg_num = std::max(1, int(std::floor(duration / .05)));
+  const double delta_t = duration / seg_num;
+  std::vector<Eigen::Vector3d> vecPath(seg_num + 1);
   std::vector<Eigen::Vector3d> vecVel(seg_num + 1), vecAcc(seg_num + 1);
-  for(int i = 0; i < seg_num + 1; ++i)
+  // Compute every column on the same grid. A second floating-point loop
+  // for curvature could add an extra sample after the last velocity.
+  std::vector<double> vecCurv(seg_num + 1), vecW(seg_num + 1);
+  for(int i = 0; i <= seg_num; ++i)
   {
-    vecPath[i] = bspline.evaluateDeBoorT(i * delta_t);
-    vecVel[i]  = bspline_vel.evaluateDeBoorT(i * delta_t);
-    vecAcc[i]  = bspline_acc.evaluateDeBoorT(i * delta_t);
+    const double t = i == seg_num ? duration : i * delta_t;
+    vecPath[i] = bspline.evaluateDeBoorT(t);
+    vecVel[i]  = bspline_vel.evaluateDeBoorT(t);
+    vecAcc[i]  = bspline_acc.evaluateDeBoorT(t);
+    const double speed = vecVel[i].norm();
+    if (speed > .1) {
+      vecCurv[i] = vecVel[i].cross(vecAcc[i]).norm() / (speed * speed * speed);
+      vecW[i] = vecCurv[i] * speed;
+    }
   }
-  std::vector<double> vecCurv = bspline.getCurvature(delta_t);
   Eigen::MatrixXd ctrl_pts = bspline.getControlPoint();
   std::vector<Eigen::Vector3d> ctrl_pts_vec = matrixToVectors(ctrl_pts);
-  std::vector<double> vecW(vecCurv.size(), 0.0);
-  for(int i = 0; i < vecCurv.size(); ++i)
-  {
-    vecW[i] = vecCurv[i] * vecVel[i].norm();
-  }
   string file_path = src_file + "path_" + feature + ".txt";
   string file_vel  = src_file + "vel_" + feature + ".txt";
   string file_acc  = src_file + "acc_" + feature + ".txt";
@@ -1218,15 +1091,15 @@ void FastPlannerManager::saveYawBsplineInfo(NonUniformBspline& bspline,
                                             const string& feature, bool isUniform)
 {
   NonUniformBspline bspline_vel = bspline.getDerivative();
-  double delta_t = 0.05;
-  double duration = bspline.getTimeSum();
-  int seg_num = floor(duration / delta_t);
-  delta_t = duration / double(seg_num); 
+  const double duration = bspline.getTimeSum();
+  const int seg_num = std::max(1, int(std::floor(duration / .05)));
+  const double delta_t = duration / seg_num;
   std::vector<double> vecAngle(seg_num + 1), vecAngleVel(seg_num + 1);
-  for(int i = 0; i < seg_num + 1; ++i)
+  for(int i = 0; i <= seg_num; ++i)
   {
-    vecAngle[i]  = bspline.evaluateDeBoorT(i * delta_t)(0);
-    vecAngleVel[i]  = bspline_vel.evaluateDeBoorT(i * delta_t)(0);
+    const double t = i == seg_num ? duration : i * delta_t;
+    vecAngle[i] = bspline.evaluateDeBoorT(t)(0);
+    vecAngleVel[i] = bspline_vel.evaluateDeBoorT(t)(0);
   }
 
   string file_angle      = src_file + "angle_" + feature + ".txt";
@@ -1262,24 +1135,16 @@ void calCtrlPtAngleAndVel(vector<double>& yaw_angle, vector<double>& yaw_angle_v
   yaw_angle.clear();
   yaw_angle_vel.clear();
   yaw_angle_vel_constraints.clear();
-  Eigen::Vector3d vec1, vec0, vel;
-  double angle, angle_vel;
-  double rorate_dir;
-  // 前3个不动
-  // 使用后向差分来计算当前点的角速度.计算的是当前i的！！
   for(int i = 0; i < ctrl_pts.rows() - 2; ++i)
   {
-    vec0 = ctrl_pts.row(i + 1) - ctrl_pts.row(i - 0);  //前一个vec
-    vec1 = ctrl_pts.row(i + 2) - ctrl_pts.row(i + 1);
-    
-    angle = std::atan2(vec0(1), vec0(0));
-    // theta1 - theta0的值大小就是两个向量的夹角，然后再通过旋转方向来判断正负
-    angle_vel = acos(vec0.dot(vec1) / (vec1.norm() * vec0.norm()))/ts;
-    rorate_dir = Eigen::Vector3d(0, 0, 1).dot(vec0.cross(vec1));
-    // if(rorate_dir < 0) angle_vel *= -1;
-    yaw_angle.push_back(angle);
-    yaw_angle_vel.push_back(angle_vel);
-    vel = vec0;
-    yaw_angle_vel_constraints.push_back(vel.norm()/ts * tan(60 / 57.3) / 0.6);
+    const Eigen::Vector3d vec0 = ctrl_pts.row(i + 1) - ctrl_pts.row(i);
+    const Eigen::Vector3d vec1 = ctrl_pts.row(i + 2) - ctrl_pts.row(i + 1);
+    // Preserve the unsigned turn angle. Repeated control points at a stop
+    // have no heading change to report.
+    const double turn = vec0.squaredNorm() > 0. && vec1.squaredNorm() > 0.
+        ? std::atan2(vec0.cross(vec1).norm(), vec0.dot(vec1)) : 0.;
+    yaw_angle.push_back(std::atan2(vec0(1), vec0(0)));
+    yaw_angle_vel.push_back(turn / ts);
+    yaw_angle_vel_constraints.push_back(vec0.norm()/ts * tan(60 / 57.3) / 0.6);
   }
 }

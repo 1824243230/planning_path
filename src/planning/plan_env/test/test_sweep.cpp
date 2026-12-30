@@ -6,6 +6,63 @@ Scene openRoad() {
   return {1,10,{200,200,.1,Vec(-10,-10),std::vector<char>(40000,0)},{}};
 }
 }
+TEST(Corridor, empty_map_keeps_boundary_planes_tracks_and_current_visibility) {
+  auto s=openRoad();
+  Limits b;
+  Cell c;
+  Occupancy clear(s,b);
+  ASSERT_TRUE(clear.check({Vec::Zero()},10,10,C0,&c));
+  EXPECT_EQ(4u,c.planes.size());
+  EXPECT_FALSE(clear.check({Vec(9.5,0)},10,10,C0,&c));
+  EXPECT_EQ("unknown",clear.reason);
+  EXPECT_TRUE(c.planes.empty());
+
+  s.tracks={{42,10,{0,0},{.1,0},.15,.01,true,true,4}};
+  Occupancy moving(s,b);
+  EXPECT_FALSE(moving.check({Vec::Zero()},10,10,C3,&c));
+  EXPECT_EQ(42,moving.blocker);
+  s.grid.current_scan=true;
+  Occupancy unseen(s,b);
+  EXPECT_FALSE(unseen.check({Vec::Zero()},10,10,C0));
+  EXPECT_EQ("unknown",unseen.reason);
+}
+
+TEST(Corridor, partial_edge_tiles_preserve_contact_and_corridor_clipping) {
+  Scene s{1,10,{36,27,.1,Vec(-1,-1),std::vector<char>(36*27,0)},{}};
+  auto& g=s.grid;
+  Limits b;
+  b.hidden_speed=b.hidden_radius=b.extra=0;
+  b.ego=.1;
+  g.cells[24*g.nx+32]=1;
+  const Vec wall=g.center(32,24)-Vec(.05,0);
+  Occupancy field(s,b);
+  EXPECT_FALSE(field.check({wall-Vec(.1001,0)},10,10,C0));
+  EXPECT_EQ("clearance",field.reason);
+  Cell c;
+  ASSERT_TRUE(field.check({wall-Vec(.35,0)},10,10,C0,&c));
+  ASSERT_FALSE(c.planes.empty());
+  EXPECT_NEAR(wall.x()-b.ego-1e-4,c.planes.front().b,1e-12);
+  EXPECT_FALSE(field.check({wall-Vec(1,0),wall+Vec(.05,0)},10,10,C0));
+  EXPECT_FALSE(field.check({wall+Vec(.2001,0)},10,10,C0));
+  EXPECT_EQ("clearance",field.reason);
+}
+
+TEST(Corridor, clearance_on_a_grid_line_is_closed_on_both_axes) {
+  Scene s{1,10,{24,24,.1,Vec::Zero(),std::vector<char>(24*24,0)},{}};
+  s.grid.cells[3*24+3]=1;
+  Limits b;
+  b.hidden_speed=b.hidden_radius=b.extra=0;
+  b.ego=.1;
+  Occupancy field(s,b);
+  // The occupied cell ends at .4. Equality at the .0002 separation
+  // threshold must include the previous row, even across a tile edge.
+  for(Vec p:{Vec(.5002,.35),Vec(.35,.5002)}) {
+    EXPECT_FALSE(field.check({p},10,10,C0));
+    EXPECT_EQ("clearance",field.reason);
+  }
+  EXPECT_TRUE(field.check({Vec(.35,.5003)},10,10,C0));
+}
+
 TEST(Corridor, remaining_starts_at_the_observation_even_across_clock_boundaries) {
   Limits bounds;
   bounds.timing=.01;
@@ -338,6 +395,28 @@ TEST(Corridor, new_shadow_replaces_historical_free_portals) {
   EXPECT_FALSE(o.check({Vec::Zero()},10,11,C3));
   EXPECT_TRUE(o.check({Vec::Zero()},10,10.3,C3));
   EXPECT_FALSE(o.check({Vec(1.3,0)},10,10,C0));
+}
+
+TEST(Corridor, sparse_scan_keeps_both_edges_of_the_observed_columns) {
+  Scene s{1,10,{31,41,1.,Vec::Zero(),std::vector<char>(31*41,0)},{}};
+  auto& g=s.grid;
+  g.current_scan=true;
+  // The sensor visits these rows out of map order. Their neighbours
+  // have historical free evidence but no samples from this scan.
+  for(int y:{21,22,20})g.beam_samples.push_back(g.center(7,y));
+  Limits b;
+  b.ego=.01;
+  b.extra=b.hidden_radius=0;
+  Occupancy field(s,b);
+  for(double dx:{-.25,.25}) {
+    const Vec p(7.5+dx,21.5);
+    EXPECT_TRUE(field.check({p},10,10.2,C3));
+    EXPECT_FALSE(field.check({p},10,10.3,C3));
+    EXPECT_EQ("unknown",field.reason);
+    EXPECT_DOUBLE_EQ(dx<0 ? 7. : 8.,field.conflict_cell.x());
+  }
+  EXPECT_FALSE(field.check({g.center(7,23)},10,10,C0));
+  EXPECT_EQ("unknown",field.reason);
 }
 
 TEST(Corridor, current_scan_preserves_frontiers_and_distant_obstacles) {

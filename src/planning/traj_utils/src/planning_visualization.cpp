@@ -85,6 +85,7 @@ PlanningVisualization::PlanningVisualization(ros::NodeHandle& nh) {
 
 void PlanningVisualization::displaySphereList(const vector<Eigen::Vector3d>& list, double resolution,
                                               const Eigen::Vector4d& color, int id, int pub_id) {
+  if (!pubs_[pub_id].getNumSubscribers()) return;
   visualization_msgs::Marker mk;
   mk.header.frame_id = "world";
   mk.header.stamp    = ros::Time::now();
@@ -121,6 +122,7 @@ void PlanningVisualization::displaySphereList(const vector<Eigen::Vector3d>& lis
 
 void PlanningVisualization::displayCubeList(const vector<Eigen::Vector3d>& list, double resolution,
                                             const Eigen::Vector4d& color, int id, int pub_id) {
+  if (!pubs_[pub_id].getNumSubscribers()) return;
   visualization_msgs::Marker mk;
   mk.header.frame_id = "world";
   mk.header.stamp    = ros::Time::now();
@@ -159,6 +161,7 @@ void PlanningVisualization::displayCubeList(const vector<Eigen::Vector3d>& list,
 void PlanningVisualization::displayLineList(const vector<Eigen::Vector3d>& list1,
                                             const vector<Eigen::Vector3d>& list2, double line_width,
                                             const Eigen::Vector4d& color, int id, int pub_id) {
+  if (!pubs_[pub_id].getNumSubscribers()) return;
   visualization_msgs::Marker mk;
   mk.header.frame_id = "world";
   mk.header.stamp    = ros::Time::now();
@@ -198,7 +201,9 @@ void PlanningVisualization::displayLineList(const vector<Eigen::Vector3d>& list1
 
 void PlanningVisualization::displayCloudpoint(const vector<Eigen::Vector3d>& pointcloud, int pub_id)
 {
+  if (!pubs_[pub_id].getNumSubscribers()) return;
   pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
+  cloud->points.reserve(pointcloud.size());
   for(const auto & pt : pointcloud)
   {
     pcl::PointXYZ pcl_point;
@@ -253,7 +258,9 @@ void PlanningVisualization::drawBspline(NonUniformBspline& bspline, double size,
                                         const Eigen::Vector4d& color, bool show_ctrl_pts, double size2,
                                         const Eigen::Vector4d& color2, int id1, int id2,
                                         int draw_tmp_traj) {
-  if (bspline.getControlPoint().size() == 0) return;
+  if (!traj_pub_.getNumSubscribers()) return;
+  const auto ctrl_pts = bspline.getControlPoint();
+  if (ctrl_pts.size() == 0) return;
 
   vector<Eigen::Vector3d> traj_pts;
   double                  tm, tmp;
@@ -268,8 +275,8 @@ void PlanningVisualization::drawBspline(NonUniformBspline& bspline, double size,
   // draw the control point
   if (!show_ctrl_pts) return;
 
-  Eigen::MatrixXd         ctrl_pts = bspline.getControlPoint();
   vector<Eigen::Vector3d> ctp;
+  ctp.reserve(ctrl_pts.rows());
 
   for (int i = 0; i < int(ctrl_pts.rows()); ++i) {
     Eigen::Vector3d pt = ctrl_pts.row(i).transpose();
@@ -451,6 +458,7 @@ void PlanningVisualization::drawPrediction(ObjPrediction pred, double resolution
 
 void PlanningVisualization::drawYawTraj(NonUniformBspline& pos, NonUniformBspline& yaw,
                                         const double& dt) {
+  if (!yaw_pub_.getNumSubscribers()) return;
   double                  duration = pos.getTimeSum();
   vector<Eigen::Vector3d> pts1, pts2;
 
@@ -490,7 +498,10 @@ void PlanningVisualization::drawVisitedNodes(const vector<Eigen::Vector3d>& poin
 void PlanningVisualization::drawSearchTree(const vector<Eigen::Vector4d>& search_tree, const double ground_height, 
                                            const Eigen::Vector4d & color)
 {
+  if (!search_tree_pub_.getNumSubscribers()) return;
   vector<Eigen::Vector3d> pts1, pts2;
+  pts1.reserve(search_tree.size());
+  pts2.reserve(search_tree.size());
   for (int i = 0; i < search_tree.size(); ++i) {
     Eigen::Vector3d pt1, pt2;
     pt1.x() = search_tree[i](0);
@@ -508,6 +519,7 @@ void PlanningVisualization::drawSearchTree(const vector<Eigen::Vector4d>& search
 
 void PlanningVisualization::drawPerceptionInfo(const vector<Eigen::Vector3d>& points, const double& size)
 {
+    if (!perception_info_pub_.getNumSubscribers()) return;
     visualization_msgs::Marker mk;
     mk.header.frame_id = "world";
     mk.header.stamp    = ros::Time::now();

@@ -108,39 +108,45 @@ void VoronoiLayer::outlineMap(unsigned char* costarr, int nx, int ny, unsigned c
 
 bool VoronoiLayer::update_by_occupancy_map(const std::vector<char>& occupancy_map, int map_size_x, int map_size_y)
 {
+  return updateOccupancy(occupancy_map, map_size_x, map_size_y, 1, true);
+}
+
+void VoronoiLayer::costmapCB(const nav_msgs::OccupancyGrid::ConstPtr& msg)
+{
+  updateOccupancy(msg->data, msg->info.width, msg->info.height, -1, false);
+}
+
+template <typename Cell>
+bool VoronoiLayer::updateOccupancy(const std::vector<Cell>& cells, unsigned int width, unsigned int height,
+                                   int occupied_value, bool report_runtime)
+{
   boost::unique_lock<boost::mutex> lock(mutex_);
-  // std::cout << "map_size_x: " << map_size_x << ", map_size_y: " << map_size_y << std::endl;
-  const bool resized = last_size_x_ != map_size_x || last_size_y_ != map_size_y;
+  if (!width || !height || cells.size() < static_cast<size_t>(width) * height) return false;
+  const bool resized = last_size_x_ != width || last_size_y_ != height;
   if (resized)
   {
-    voronoi_.initializeEmpty(map_size_x, map_size_y);
-    for (unsigned int i = 0; i < map_size_x; ++i) {
-      voronoi_.occupyCell(i, 0);           // 上边界
-      voronoi_.occupyCell(i, map_size_y - 1); // 下边界
+    voronoi_.initializeEmpty(width, height);
+    for (unsigned int x = 0; x < width; ++x) {
+      voronoi_.occupyCell(x, 0);
+      voronoi_.occupyCell(x, height - 1);
     }
-    for (unsigned int j = 0; j < map_size_y; ++j) {
-        voronoi_.occupyCell(0, j);           // 左边界
-        voronoi_.occupyCell(map_size_x - 1, j); // 右边界
+    for (unsigned int y = 0; y < height; ++y) {
+      voronoi_.occupyCell(0, y);
+      voronoi_.occupyCell(width - 1, y);
     }
-    last_size_x_ = map_size_x;
-    last_size_y_ = map_size_y;
-    esdf_data_.resize(last_size_x_ * last_size_y_, 1000.0);
+    last_size_x_ = width;
+    last_size_y_ = height;
+    esdf_data_.resize(static_cast<size_t>(width) * height, 1000.0);
   }
-  std::vector<IntPoint> new_free_cells, new_occupied_cells;
-  for (unsigned int i = 1; i < last_size_x_ - 2; ++i)
-  {  
-    for (unsigned int j = 1; j < last_size_y_ - 2; ++j)
-    {
-      int index = j * last_size_x_ + i;
-      if (voronoi_.isOccupied(i, j) && occupancy_map[index] != 1)
-      {
-        new_free_cells.emplace_back(i, j);
-      }
 
-      if (!voronoi_.isOccupied(i, j) && occupancy_map[index] == 1)
-      {
-        new_occupied_cells.emplace_back(i, j);
-      }
+  // Both inputs update the static grid only. Keep the original column order
+  // and clear-before-add order for equidistant Voronoi cells.
+  std::vector<IntPoint> new_free_cells, new_occupied_cells;
+  for (unsigned int x = 1; x + 2 < width; ++x) {
+    for (unsigned int y = 1; y + 2 < height; ++y) {
+      const bool occupied = cells[static_cast<size_t>(y) * width + x] == occupied_value;
+      if (occupied == voronoi_.isStaticOccupied(x, y)) continue;
+      (occupied ? new_occupied_cells : new_free_cells).emplace_back(x, y);
     }
   }
   // A new map also has new occupied boundaries, even if its interior is empty.
@@ -150,26 +156,18 @@ bool VoronoiLayer::update_by_occupancy_map(const std::vector<char>& occupancy_ma
     publishVoronoiGrid();
     return false; // 没有变化
   }
-  for (size_t i = 0; i < new_free_cells.size(); ++i)
-  {
-    voronoi_.clearCell(new_free_cells[i].x, new_free_cells[i].y);
-  }
-
-  for (size_t i = 0; i < new_occupied_cells.size(); ++i)
-  {
-    voronoi_.occupyCell(new_occupied_cells[i].x, new_occupied_cells[i].y);
-  }
+  for (const auto& cell : new_free_cells) voronoi_.clearCell(cell.x, cell.y);
+  for (const auto& cell : new_occupied_cells) voronoi_.occupyCell(cell.x, cell.y);
 
   SimpleTimer timer;
   voronoi_.update();
   voronoi_.prune();
 
-  for (int x = 0; x < last_size_x_; ++x)
+  for (unsigned int x = 0; x < width; ++x)
   {
-    for (int y = 0; y < last_size_y_; ++y)
+    for (unsigned int y = 0; y < height; ++y)
     {
-      int idx = y * last_size_x_ + x;
-      esdf_data_[idx] = (voronoi_.getDistance(x, y)) * resolution_;    
+      esdf_data_[static_cast<size_t>(y) * width + x] = voronoi_.getDistance(x, y) * resolution_;
     }
   }
   const double gvd_runtime = timer.elapsedMs();
@@ -178,7 +176,7 @@ bool VoronoiLayer::update_by_occupancy_map(const std::vector<char>& occupancy_ma
   gvg_updated_ = true;
   const double egvg_runtime = timer.elapsedMs();
 
-  if (egvg_runtime_pub_.getNumSubscribers()) publishRuntime(gvd_runtime, egvg_runtime);
+  if (report_runtime && egvg_runtime_pub_.getNumSubscribers()) publishRuntime(gvd_runtime, egvg_runtime);
   publishGVG(gvg_->getGraphs());
   publishVoronoiGrid();
   // publishDistanceCloud();
@@ -194,215 +192,6 @@ void VoronoiLayer::publishRuntime(double gvd_runtime, double egvg_runtime)
   egvg_runtime_pub_.publish(runtime_msg);
 }
 
-
-void VoronoiLayer::costmapCB(const nav_msgs::OccupancyGrid::ConstPtr& map_msg)
-{
-
-  boost::unique_lock<boost::mutex> lock(mutex_);
-
-  unsigned int size_x = map_msg->info.width;
-  unsigned int size_y = map_msg->info.height;
-
-  const bool resized = last_size_x_ != size_x || last_size_y_ != size_y;
-  if (resized)
-  {
-    voronoi_.initializeEmpty(size_x, size_y);
-    for (unsigned int i = 0; i < size_x; ++i) {
-      voronoi_.occupyCell(i, 0);           // 上边界
-      voronoi_.occupyCell(i, size_y - 1); // 下边界
-    }
-    for (unsigned int j = 0; j < size_y; ++j) {
-        voronoi_.occupyCell(0, j);           // 左边界
-        voronoi_.occupyCell(size_x - 1, j); // 右边界
-    }
-    last_size_x_ = size_x;
-    last_size_y_ = size_y;
-    esdf_data_.resize(last_size_x_ * last_size_y_, 1000.0);
-  }
-
-  std::vector<IntPoint> new_free_cells, new_occupied_cells;
-  for (unsigned int i = 1; i < size_x - 2; ++i)
-  {  
-    for (unsigned int j = 1; j < size_y - 2; ++j)
-    {
-      int index = j * size_x + i;
-      if (voronoi_.isOccupied(i, j) && map_msg->data[index] != -1)
-      {
-        new_free_cells.emplace_back(i, j);
-      }
-
-      if (!voronoi_.isOccupied(i, j) && map_msg->data[index] == -1)
-      // if (!voronoi_.isOccupied(i, j) && map_msg->getCost(i, j) >= 128)
-      {
-        new_occupied_cells.emplace_back(i, j);
-      }
-    }
-  }
-  if (!resized && new_free_cells.empty() && new_occupied_cells.empty())
-  {
-    publishGVG(gvg_->getGraphs());
-    publishVoronoiGrid();
-    return; // 没有变化
-  }
-  for (size_t i = 0; i < new_free_cells.size(); ++i)
-  {
-    voronoi_.clearCell(new_free_cells[i].x, new_free_cells[i].y);
-  }
-
-  for (size_t i = 0; i < new_occupied_cells.size(); ++i)
-  {
-    voronoi_.occupyCell(new_occupied_cells[i].x, new_occupied_cells[i].y);
-  }
-
-  // start timing
-  SimpleTimer timer;
-  voronoi_.update();
-  voronoi_.prune();
-
-  for (int x = 0; x < last_size_x_; ++x)
-  {
-    for (int y = 0; y < last_size_y_; ++y)
-    {
-      int idx = y * last_size_x_ + x;
-      esdf_data_[idx] = (voronoi_.getDistance(x, y)) * resolution_;    
-    }
-  }
-
-  // 不要使用这个，反而效果不好
-  // voronoi_.updateAlternativePrunedDiagram();
-
-  #ifdef VERBOSE
-  timer.print("Voronoi Update");    
-  #endif
-  timer.reset();
-  gvg_->createGraph(voronoi_);
-  gvg_updated_ = true;
-  #ifdef VERBOSE
-  timer.print("GVG Create"); 
-  #endif
-  // ------------- Drawing ----------------------
-  // 将找到的图结构画到cv::Mat上
-  // cv::Mat voronoiImg = cv::Mat::zeros(size_y, size_x, CV_8UC3);
-  // voronoiImg.setTo(cv::Scalar(255, 255, 255));
-  // cv::Mat voronoiImg2 = voronoiImg.clone();     // 原始的voronoi图
-  // cv::Mat voronoiImg3 = voronoiImg.clone();     
-  // for (int y = 0; y < size_y; ++y)
-  // {
-  //   for (int x = 0; x < size_x; ++x)
-  //   {
-  //     if (voronoi_.isVoronoiWithDisThr(x, y, clearance_low_thr_))
-  //     {
-  //       voronoiImg2.at<cv::Vec3b>(size_y - y - 1, x)[0] = 255;   // 蓝色通道
-  //       voronoiImg2.at<cv::Vec3b>(size_y - y - 1, x)[1] = 255;   // 绿色通道
-  //       voronoiImg2.at<cv::Vec3b>(size_y - y - 1, x)[2] = 0;   // 红色通道
-  //     }
-  //   }
-  // }                     
-  // auto gvg_graphs = gvg_->getGraphs();
-  // for(int i = 0; i < gvg_graphs.size(); ++i)
-  // {
-  //   auto graph = gvg_graphs[i];
-  //   int index = 0;
-  //   for(auto& node : graph)
-  //   {
-  //     auto node_ptr = node.second;
-  //     IntPoint node_pos = node_ptr->pos;
-  //     if (node_ptr->type == GraphNode::Strong) // 绘制强节点
-  //     {
-  //       // cv::circle(voronoiImg, cv::Point(node_pos.x, size_y - node_pos.y - 1), 1, cv::Scalar(0, 0, 255), -1);
-  //       voronoiImg.at<cv::Vec3b>(size_y - node_pos.y - 1, node_pos.x) = cv::Vec3b(0, 0, 255);   
-  //     }
-  //     else if (node_ptr->type == GraphNode::Weak) // 绘制弱节点
-  //     {
-  //       // cv::circle(voronoiImg, cv::Point(node_pos.x, size_y - node_pos.y - 1), 1, cv::Scalar(255, 0, 0), -1);
-  //       voronoiImg.at<cv::Vec3b>(size_y - node_pos.y - 1, node_pos.x) = cv::Vec3b(255, 0, 0);  
-  //     }
-  //     std::vector<Path> paths = node_ptr->neighbor_paths;
-  //     for (const auto& path : paths)
-  //     {
-  //       if (path.path.empty())
-  //       {
-  //         continue;
-  //       }
-  //       for (size_t j = 0; j < path.path.size(); ++j)
-  //       {
-  //         // std::cout << "x, y: " << path.path[j].x << ", " << size_y - path.path[j].y - 1 << std::endl;
-  //         voronoiImg.at<cv::Vec3b>(size_y - path.path[j].y - 1, path.path[j].x)[0] = 0;   // 蓝色通道
-  //         voronoiImg.at<cv::Vec3b>(size_y - path.path[j].y - 1, path.path[j].x)[1] = 255; // 绿色通道
-  //         voronoiImg.at<cv::Vec3b>(size_y - path.path[j].y - 1, path.path[j].x)[2] = 0;   // 红色通道
-  //       }
-  //     }
-  //     int debug = 0;
-  //     ++index;
-  //   }
-  //   int debug = 0;
-  // }
-
-  // auto truncated_points = gvg_->getTruncatedPoints();
-  // for (const auto& point : truncated_points)
-  // {
-  //   // cv::circle(voronoiImg, cv::Point(point.x, size_y - point.y - 1), 1, cv::Scalar(0, 255, 255), -1);
-  //   // std::cout << "Truncated Point: " << point.x << ", " << point.y;
-  //   // std::cout << ", Distance: " << voronoi_.getDistanceSq(point.x, point.y) << std::endl;
-  //   cv::Vec3b pixel = voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x);
-  //   if (pixel == cv::Vec3b(0, 0, 255) || pixel == cv::Vec3b(255, 0, 0)) continue;   // 不画在强弱节点上
-  //   if (pixel == cv::Vec3b(255, 255, 255)) continue; // 原本是白色的点不画，不展示已经被冗余去除的点
-  //   // if (voronoiImg2.at<cv::Vec3b>(size_y - point.y - 1, point.x) == cv::Vec3b(255, 255, 0)) continue; 
-  //   voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x)[0] = 100;   // 蓝色通道
-  //   voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x)[1] = 20; // 绿色通道
-  //   voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x)[2] = 150;   // 红色通道
-  //   int debug = 0;
-  // }
-  // auto completeCoonction_points = gvg_->getCompleteConnectionPoints();
-  // for (const auto& point : completeCoonction_points)
-  // {
-  //   // cv::circle(voronoiImg, cv::Point(point.x, size_y - point.y - 1), 1, cv::Scalar(255, 0, 255), -1);
-  //   cv::Vec3b pixel = voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x);
-  //   if (pixel == cv::Vec3b(0, 0, 255) || pixel == cv::Vec3b(255, 0, 0)) continue;
-  //   if (pixel == cv::Vec3b(255, 255, 255)) continue; 
-  //   // if (voronoiImg2.at<cv::Vec3b>(size_y - point.y - 1, point.x) == cv::Vec3b(255, 255, 0)) continue; 
-  //   voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x)[0] = 255;   // 蓝色通道
-  //   voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x)[1] = 0; // 绿色通道
-  //   voronoiImg.at<cv::Vec3b>(size_y - point.y - 1, point.x)[2] = 255;   // 红色通道
-  //   int debug = 0;
-  // }
-  // cv::Mat esdf_img = cv::Mat::zeros(size_y, size_x, CV_8UC3);
-  // drawESDFToMat(esdf_img);       
-  // int debug = 0;
-
-  // 将占据地图、voronoi的is_voronoi和gvg里面的is_voronoi都存放下来
-  // cv::Mat voronoiMix = cv::Mat::zeros(size_y, size_x, CV_8UC3);
-  // static int idx = 0;
-  // for (int y = 0; y < size_y; ++y)
-  // {
-  //   for (int x = 0; x < size_x; ++x)
-  //   {
-  //     if (voronoi_.isVoronoi(x, y))
-  //     {
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[0] = 0;   // 蓝色通道
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[1] = 0;   // 绿色通道
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[2] = 255;   // 红色通道
-  //     }
-  //     if (gvg_->isVoronoi(x, y))
-  //     {
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[0] = 0;   // 蓝色通道
-  //       voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[1] = 255;   // 绿色通道
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[2] = 0;   // 红色通道
-  //     }      
-  //     if (voronoi_.isOccupied(x, y))
-  //     {
-  //       voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[0] = 255;   // 蓝色通道
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[1] = 0;   // 绿色通道
-  //       // voronoiMix.at<cv::Vec3b>(size_y - y - 1, x)[2] = 0;   // 红色通道
-  //     }
-  //   }
-  // } 
-  // ------------- Drawing End ----------------------
-
-  publishGVG(gvg_->getGraphs());
-  publishVoronoiGrid();
-  // publishDistanceCloud();
-}
 
 namespace {
 nav_msgs::OccupancyGrid displayGrid(unsigned int width, unsigned int height, float resolution, double z)

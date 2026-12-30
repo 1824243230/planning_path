@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 #include <plan_manage/kino_replan_fsm.h>
 #include <ros/callback_queue.h>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 namespace {
 using Eigen::Vector3d;
@@ -746,6 +749,26 @@ TEST_F(Legacy, kino_full_pool_still_checks_queued_connections) {
   EXPECT_EQ(3, planner.use_node_num_);
 }
 
+TEST_F(Legacy, kino_only_replaces_open_edge_after_checking_its_endpoint) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.allocate_num_ = 2;
+  planner.acc_discrete_num_ = 1;
+  planner.resolution_ = planner.vel_resolution_ = 1.;
+  planner.horizon_ = .18;
+  planner.shot_distance_ = 0.;
+  // Both 0.4 s motions share a search key. Braking ends at x=.03.
+  // Coasting costs less but only its last sample enters the x=[.1,.2) map cell.
+  for (bool blocked : {true, false}) {
+    setDistance(.15, .05, blocked ? .1 : 1.);
+    ASSERT_EQ(planner.REACH_HORIZON, planner.search({-.17, .05, 0}, {.7, 0, 0},
+        Vector3d::Zero(), 0., {1.05, .05, 0}, Vector3d::Zero(), 0., false));
+    double dt = .1;
+    const auto path = planner.getKinoTraj(dt);
+    ASSERT_FALSE(path.empty());
+    EXPECT_NEAR(path.back().x(), blocked ? .03 : .11, 1e-9);
+  }
+}
+
 TEST_F(Legacy, kino_crossing_obstacle_changes_arrival_time) {
   auto& planner = *manager().kino_path_finder_;
   auto prediction = std::make_shared<std::vector<fast_planner::PolynomialPrediction>>(1);
@@ -885,6 +908,11 @@ TEST_F(Legacy, legacy_retime) {
   EXPECT_FALSE(events.initially_feasible);
   ASSERT_EQ(3u, events.retimed_knots.size());
   auto& info = manager().local_data_;
+  // Without trajectory dumps, the unconstrained comparison is unused.
+  // The temporary spline shown in RViz still comes from the yaw pass.
+  EXPECT_EQ(0,manager().bspline_optimizers_[0]->getControlPoints().size());
+  EXPECT_TRUE(info.position_traj_tmp_.getControlPoint().isApprox(
+      manager().bspline_optimizers_[5]->getControlPoints()));
   const auto& knots = events.retimed_knots.back();
   ASSERT_TRUE(info.position_traj_.getKnot().isApprox(knots));
   ASSERT_GT(knots.size(), 7);
@@ -902,6 +930,42 @@ TEST_F(Legacy, legacy_retime) {
     EXPECT_LT((info.velocity_traj_.evaluateDeBoorT(t) - velocity).norm(), 1e-5);
     EXPECT_LT((info.acceleration_traj_.evaluateDeBoorT(t) - acceleration).norm(), 1e-5);
   }
+}
+
+TEST_F(Legacy, spline_dumps_use_one_sample_grid_including_both_endpoints) {
+  char dir[] = "/tmp/tgh-spline-XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(dir));
+  auto& planner = manager();
+  planner.src_file = std::string(dir) + "/";
+  Eigen::MatrixXd points = Eigen::MatrixXd::Zero(4, 3);
+  points.col(0) << 0., .2, .4, .6;
+  points.col(1) << 0., 0., .1, .3;
+  for (double duration : {.5, .025}) {
+    NonUniformBspline path(points, 3, duration);
+    NonUniformBspline yaw(points.leftCols(1), 3, duration);
+    planner.saveBsplineInfo(path, "sample");
+    planner.saveYawBsplineInfo(yaw, "sample");
+    for (const auto* name : {"curv", "w", "angle", "angle_vel"}) {
+      SCOPED_TRACE(name);
+      std::ifstream file(planner.src_file + name + "_sample.txt");
+      double value, t;
+      int samples = 0;
+      while (file >> value >> t) {
+        EXPECT_TRUE(std::isfinite(value));
+        EXPECT_NEAR(samples * std::min(.05, duration), t, 1e-9);
+        ++samples;
+      }
+      EXPECT_EQ(duration == .5 ? 11 : 2, samples);
+    }
+  }
+  points.row(1) = points.row(0);
+  NonUniformBspline stopped(points, 3, .5);
+  planner.saveBsplineInfo(stopped, "stationary");
+  std::ifstream rates(planner.src_file + "ctrlYawDot_stationary.txt");
+  double rate = 0.;
+  EXPECT_TRUE(bool(rates >> rate));
+  EXPECT_DOUBLE_EQ(0., rate);
+  std::filesystem::remove_all(dir);
 }
 
 TEST_F(Legacy, legacy_yaw) {

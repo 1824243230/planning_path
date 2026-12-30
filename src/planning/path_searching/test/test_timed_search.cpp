@@ -69,6 +69,25 @@ TEST(Search, near_goal_brakes_without_stretching_to_horizon) {
   EXPECT_NEAR(.5,delayed.back().p.x(),1e-7);
 }
 
+TEST(Search, shortened_rollout_keeps_the_wait_and_checks_every_step) {
+  const Motion start{{0,0},0,0,0,1};
+  constexpr double dt=.125, length=27./128.;
+  int checks=0;
+  TimedSearch search(Vehicle{},dt,[&](const auto&,double begin,double end) {
+    EXPECT_DOUBLE_EQ(start.time+checks*dt,begin);
+    EXPECT_DOUBLE_EQ(begin+dt,end);
+    ++checks;
+    return true;
+  });
+  // After three holds, eight steps with a 5/16 m/s cap reach the goal.
+  const auto path=search.follow(start,{{0,0},{length,0}},1,3*dt,4.,dt,1.);
+  const std::vector<double> speeds{0,0,0,0,.125,.25,.3125,.3125,.3125,.25,.125,0};
+  ASSERT_EQ(speeds.size(),path.size());
+  EXPECT_EQ(int(path.size())-1,checks);
+  for(size_t i=0;i<path.size();++i)EXPECT_DOUBLE_EQ(speeds[i],path[i].speed);
+  EXPECT_DOUBLE_EQ(length,path.back().p.x());
+}
+
 TEST(Search, identical_controls_share_one_sweep_only_within_the_same_step) {
   // All three controls collapse to zero at rest. A later hold at the
   // same point still needs its own time-dependent collision check.

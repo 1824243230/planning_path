@@ -608,42 +608,41 @@ class CarMpc {
     state(3) += dt * a;
   }
 
-  // visualization
-  // 在可视化参考轨迹，预测的轨迹，带延迟的预测轨迹。第一个是不变的，后面两个和运行的时刻有关
-  void visualization(const double & t_start) {
+  // The three paths are non-latched and can be subscribed independently.
+  void visualization(const double& t_start) {
+    const bool spline = ref_pub_.getNumSubscribers() > 0;
+    const bool reference = ref_pub2_.getNumSubscribers() > 0;
+    const bool prediction = traj_pub_.getNumSubscribers() > 0;
+    if (!spline && !reference && !prediction) return;
+
     nav_msgs::Path msg;
     msg.header.frame_id = "world";
     msg.header.stamp = ros::Time::now();
-    geometry_msgs::PoseStamped p;
-    double t_pred = 0.0;
-    for (int i = 0; i < N_; ++i) {
-      t_pred = min(i * dt_ + t_start, traj_duration_);
-      p.pose.position.x = traj_[0].evaluateDeBoorT(t_pred)(0);
-      p.pose.position.y = traj_[0].evaluateDeBoorT(t_pred)(1);
-      p.pose.position.z = -0.5;
-      // std::cout << "Error: " << p.pose.position.y - refState_[i](1) << std::endl;
-      msg.poses.push_back(p);
+    msg.poses.resize(N_);
+    for (auto& pose : msg.poses) pose.pose.position.z = -0.5;
+    if (spline) {
+      for (int i = 0; i < N_; ++i) {
+        const double t = std::min(i * dt_ + t_start, traj_duration_);
+        const auto point = traj_[0].evaluateDeBoorT(t);
+        msg.poses[i].pose.position.x = point[0];
+        msg.poses[i].pose.position.y = point[1];
+        if (t == traj_duration_) {
+          std::fill(msg.poses.begin() + i + 1, msg.poses.end(), msg.poses[i]);
+          break;
+        }
+      }
+      ref_pub_.publish(msg);
     }
-    ref_pub_.publish(msg);
 
-    msg.poses.clear();
-    for (int i = 0; i < N_; ++i) {
-      p.pose.position.x = refState_[i](0);
-      p.pose.position.y = refState_[i](1);
-      p.pose.position.z = -0.5;
-      // std::cout << "pred state: " << refState_[i].transpose() << std::endl; 
-      msg.poses.push_back(p);
-    }
-    ref_pub2_.publish(msg);
-
-    msg.poses.clear();
-    for (int i = 0; i < N_; ++i) {
-      p.pose.position.x = predictState_[i](0);
-      p.pose.position.y = predictState_[i](1);
-      p.pose.position.z = -0.5;
-      msg.poses.push_back(p);
-    }
-    traj_pub_.publish(msg);
+    const auto publishStates = [&](const ros::Publisher& pub, const std::vector<VectorX>& states) {
+      for (int i = 0; i < N_; ++i) {
+        msg.poses[i].pose.position.x = states[i][0];
+        msg.poses[i].pose.position.y = states[i][1];
+      }
+      pub.publish(msg);
+    };
+    if (reference) publishStates(ref_pub2_, refState_);
+    if (prediction) publishStates(traj_pub_, predictState_);
 
     if(!if_printf_) return;
     // LOG(INFO) << "---------------" << std::endl;

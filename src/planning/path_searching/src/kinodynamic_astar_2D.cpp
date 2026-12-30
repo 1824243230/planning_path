@@ -176,7 +176,8 @@ bool KinodynamicAstar2D::clear(const State& state, double time) const {
   return std::isfinite(distance) && distance > 0. && distance >= obs_dis_;
 }
 
-bool KinodynamicAstar2D::feasible(const Segment& edge, double time) const {
+// Zero rejects invalid controls before integration or a map lookup.
+int KinodynamicAstar2D::sampleCount(const Segment& edge) const {
   const double v0 = edge.start(3), v1 = v0 + edge.acceleration * edge.duration;
   const double speed = std::max(std::abs(v0), std::abs(v1));
   const double normal = speed * speed * std::tan(edge.steering) / wheel_base_;
@@ -185,16 +186,30 @@ bool KinodynamicAstar2D::feasible(const Segment& edge, double time) const {
   // Changing direction requires a node at rest.
   if (!positive(edge.duration) || std::abs(edge.steering) > steering_radian_ + eps ||
       speed > max_vel_ + eps || reversal || (!reverse_enable_ && v1 < -eps) ||
-      std::hypot(edge.acceleration, normal) > max_acc_ + eps) return false;
+      std::hypot(edge.acceleration, normal) > max_acc_ + eps) return 0;
 
   const double spacing = .5 * std::min(resolution_, edt_environment_->sdf_map_->getResolution());
   const double count = std::max({double(check_num_), std::ceil(edge.duration / expand_time_),
                                  std::ceil(speed * edge.duration / spacing)});
-  if (!positive(count) || count >= std::numeric_limits<int>::max()) return false;
-  for (int i = 1; i <= int(count); ++i) {
+  if (!positive(count) || count >= std::numeric_limits<int>::max()) return 0;
+  return int(count);
+}
+
+bool KinodynamicAstar2D::clearSamples(const Segment& edge, double time, int count,
+                                     const State& end) const {
+  for (int i = 1; i < count; ++i) {
     const double t = edge.duration * i / count;
     if (!clear(propagate(edge, t), time + t)) return false;
   }
+  return clear(end, time + edge.duration);
+}
+
+bool KinodynamicAstar2D::feasible(const Segment& edge, double time, State* end) const {
+  const int count = sampleCount(edge);
+  if (!count) return false;
+  const State next = propagate(edge, edge.duration);
+  if (!clearSamples(edge, time, count, next)) return false;
+  if (end) *end = next;
   return true;
 }
 
@@ -219,6 +234,9 @@ bool KinodynamicAstar2D::connect(const PathNode& node, const State& goal, int di
     double q[3], k;
     if (DubinsPath::dubins_path_sample(&curve, distance + .5*length, q, &k) != EDUBOK)
       return false;
+    // The speed passes below can only lower the boundary speed on a turn.
+    if (arcs.empty() && k != 0. && std::abs(start(3)) - std::sqrt(max_acc_ / std::abs(k)) > eps)
+      return false;
     if (k == 0. && distance == 0. && std::abs(length - DubinsPath::dubins_path_length(&curve)) < eps) {
       // On a straight connection the switching distances are known exactly.
       // Splitting at them avoids braking early due to spatial discretization.
@@ -238,6 +256,9 @@ bool KinodynamicAstar2D::connect(const PathNode& node, const State& goal, int di
     distance += length;
   }
   if (arcs.empty()) return false;
+  const double final_curvature = std::abs(arcs.back().curvature);
+  if (final_curvature > 0. && std::abs(goal(3)) - std::sqrt(max_acc_ / final_curvature) > eps)
+    return false;
 
   // u = speed². On an arc of length ds the larger endpoint w must satisfy
   // ((w-u)/(2 ds))² + (curvature * w)² <= max_acc². Solve this quadratic
@@ -274,9 +295,8 @@ bool KinodynamicAstar2D::connect(const PathNode& node, const State& goal, int di
     const double acceleration = (direction * std::sqrt(u[i+1]) - state(3)) / dt;
     const double steering = std::atan(direction * wheel_base_ * arcs[i].curvature);
     const Segment edge{state, acceleration, steering, dt};
-    if (!feasible(edge, time)) return false;
+    if (!feasible(edge, time, &state)) return false;
     shot.push_back(edge);
-    state = propagate(edge, dt);
     time += dt;
   }
   return (state - goal).head<2>().norm() < 1e-7 &&
@@ -338,27 +358,33 @@ int KinodynamicAstar2D::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v
     return key;
   };
 
-  auto enqueue = [&](PathNodePtr parent, const State& state, double time, double cost,
-                     double acceleration, double steering, int grade, double duration) {
+  auto enqueue = [&](PathNodePtr parent, const Segment& edge, int grade, double cost) {
+    const int count = parent ? sampleCount(edge) : 0;
+    if (parent && !count) return;
+    const State state = parent ? propagate(edge, edge.duration) : start;
+    const double time = parent ? parent->time + edge.duration : time_start;
+    if (!state.allFinite() || !edt_environment_->sdf_map_->isInMap2D(Eigen::Vector2d(state.head<2>())))
+      return;
     Key key = keyFor(state, grade, time);
     // The mandatory initial control can end in the same cell as the start.
     // Only its successor is free to choose a new control.
     if (!parent && init) key(4) = steering_angle_discrete_num_ + 1;
     const auto it = discovered.find(key);
-    PathNodePtr n;
-    if (it != discovered.end()) {
-      n = it->second;
-      if (n->node_state == IN_CLOSE_SET || cost >= n->g_score) return;
-    } else {
-      if (use_node_num_ >= allocate_num_) return;
+    PathNodePtr n = it == discovered.end() ? nullptr : it->second;
+    if (n && (n->node_state == IN_CLOSE_SET || cost >= n->g_score)) return;
+    if (!n && use_node_num_ >= allocate_num_) return;
+    // Dominated successors need no EDT queries. Keep the previous OPEN entry
+    // intact until every sample of the cheaper replacement has passed.
+    if (parent && !clearSamples(edge, parent->time, count, state)) return;
+    if (!n) {
       n = &path_node_pool_[use_node_num_++];
       discovered.emplace(key, n);
     }
     n->index = key.head<3>();
     n->state = state;
     n->parent = parent;
-    n->input << acceleration, steering, 0.;
-    n->duration = duration;
+    n->input << edge.acceleration, edge.steering, 0.;
+    n->duration = edge.duration;
     n->time = time;
     n->time_idx = key(5);
     n->steering_grade = grade;
@@ -378,7 +404,7 @@ int KinodynamicAstar2D::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v
     return cost;
   };
   double best_cost = std::numeric_limits<double>::infinity();
-  enqueue(nullptr, start, time_start, 0., 0., 0., 0, 0.);
+  enqueue(nullptr, {start, 0., 0., 0.}, 0, 0.);
   std::vector<Segment> shot;
   while (!open.empty()) {
     const auto entry = open.top();
@@ -432,10 +458,8 @@ int KinodynamicAstar2D::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v
     if (use_node_num_ >= allocate_num_) continue;
     const auto expand = [&](double acceleration, double steering, int grade, double dt) {
       const Segment edge{x, acceleration, steering, dt};
-      const State next = propagate(edge, dt);
-      if (!feasible(edge, node->time)) return;
       const double cost = edgeCost(edge, node->steering_grade, grade);
-      enqueue(node, next, node->time + dt, node->g_score + cost, acceleration, steering, grade, dt);
+      enqueue(node, edge, grade, node->g_score + cost);
     };
 
     if (continued) {

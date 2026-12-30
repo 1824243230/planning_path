@@ -11,6 +11,7 @@ const auto normals=[]{
   return v;
 }();
 constexpr double gap=1e-4;
+constexpr int tile=4;
 }
 
 // A translating disk cannot cross a measured surface. For the normal
@@ -66,14 +67,36 @@ double Occupancy::detour(Run& run,int axis,double travel) {
 }
 
 // Compress equal adjacent occupied/unknown cells. A run is an exact rectangle.
-Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.ny) {
+Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b) {
   const Grid& g=s.grid;
+  // With a live scan, even historical free cells can be occluded.
+  if(!g.current_scan && std::all_of(g.cells.begin(),g.cells.end(),[](char v){return v==0;}))return;
+  rows_.resize(g.ny);
+  stride_=(g.nx+tile-1)/tile+1;
+  tiles_.resize(stride_*((g.ny+tile-1)/tile+1));
+  auto mark=[&](int y,int begin,int end) {
+    auto row=tiles_.begin()+(y/tile+1)*stride_+1;
+    std::fill(row+begin/tile,row+(end+tile-1)/tile,1);
+  };
   // An unseen centre entering observed free space must cross a free /
   // unknown interface, not a known static wall. Every unknown cell remains
   // an obstacle, but only the interfaces can emit time-growing fronts.
   const double r=b.hidden_min_radius, h=g.resolution;
-  const int range=r>0 && r<=b.hidden_radius && r<h*100 ? int(std::ceil(r/h))+1 : 0;
-  std::vector<int> observed(g.cells.size(),-1);
+  // Only a measured wall or a beam sample can tighten a portal.
+  const bool witnesses=r>0 && r<=b.hidden_radius && r<h*100 &&
+      (!g.beam_samples.empty() || std::find(g.cells.begin(),g.cells.end(),1)!=g.cells.end());
+  const int range=witnesses ? int(std::ceil(r/h))+1 : 0;
+  // Rows without samples all read from the same initial row of -1s.
+  // Initialize each remaining row once, when its first sample arrives.
+  std::vector<size_t> offset(range || g.current_scan ? g.ny : 0);
+  std::vector<int> observed;
+  if(range || g.current_scan) {
+    observed.reserve((1+std::min(size_t(g.ny),g.beam_samples.size()))*g.nx);
+    observed.resize(g.nx,-1);
+  }
+  // A front needs an adjacent free cell. Historical queries without a
+  // current scan still consider interfaces across the full map.
+  int left=g.current_scan?g.nx:0, right=g.current_scan?-1:g.nx-1;
   // One empty row on either side simplifies the boundary test below.
   std::vector<char> free_rows(g.ny+2,0);
   // Link this scan's representatives within each cell, without allocating
@@ -85,8 +108,17 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
     auto id=((p-g.origin)/h).array().floor().cast<int>().eval();
     const int state=g.at(id.x(),id.y());
     if(state<0)continue;
-    if(state==0)free_rows[id.y()+1]=1;
-    int& head=observed[id.y()*g.nx+id.x()];
+    if(state==0) {
+      free_rows[id.y()+1]=1;
+      left=std::min(left,id.x()-1);
+      right=std::max(right,id.x()+1);
+    }
+    auto& row=offset[id.y()];
+    if(!row) {
+      row=observed.size();
+      observed.resize(row+g.nx,-1);
+    }
+    int& head=observed[row+id.x()];
     if(range)previous[k]=head;
     head=int(k);
   }
@@ -94,7 +126,7 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
   // area is bounded by returns on this scan, including new occlusions.
   auto visible=[&](int x,int y) {
     int state=g.at(x,y);
-    return state==0 && g.current_scan && observed[y*g.nx+x]<0?-1:state;
+    return state==0 && g.current_scan && observed[offset[y]+x]<0?-1:state;
   };
   // Projected rays can leave disconnected pockets of previously seen
   // free cells inside a divider. A hidden centre must still cross into
@@ -131,7 +163,7 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
     double closest2=r*r,nearest=INFINITY;
     for(int j=std::max(0,y-range);range && j<=std::min(g.ny-1,y+range);++j)
       for(int i=std::max(0,x-range);i<=std::min(g.nx-1,x+range);++i) {
-        const int k=observed[j*g.nx+i];
+        const int k=observed[offset[j]+i];
         if(g.at(i,j)==1) {
           const Vec witness=k>=0?g.beam_samples[k]:g.center(i,j);
           const double core=k>=0?r:r-h*std::sqrt(.5);
@@ -171,7 +203,11 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
     // then form one unknown run unless a wall interrupts it.
     if(g.current_scan && !free_rows[y] && !free_rows[y+1] && !free_rows[y+2]) {
       const auto row=g.cells.begin()+size_t(y)*g.nx;
-      if(std::all_of(row,row+g.nx,[](char v){return v==0 || v==char(-1);})) {
+      // The common wall-free case can be reduced a vector at a time.
+      unsigned char wall=0;
+      for(int x=0;x<g.nx;++x)wall |= (row[x]!=0 && row[x]!=char(-1));
+      if(!wall) {
+        mark(y,0,g.nx);
         rows_[y].push_back({g.origin+h*Vec(0,y),g.origin+h*Vec(g.nx,y+1),true,false,0});
         continue;
       }
@@ -181,12 +217,33 @@ Occupancy::Occupancy(const Scene& s,Limits b): scene(s),bounds(b),rows_(s.grid.n
       if(!v){++x;continue;}
       int begin=x;
       while(x<g.nx && visible(x,y)==v) {
-        if(v<0) {portal(x,y,1,0);portal(x,y,-1,0);portal(x,y,0,1);portal(x,y,0,-1);}
+        if(v<0 && x>=left && x<=right) {
+          portal(x,y,1,0);portal(x,y,-1,0);portal(x,y,0,1);portal(x,y,0,-1);
+        }
         ++x;
       }
+      mark(y,begin,x);
       rows_[y].push_back({g.origin+h*Vec(begin,y),g.origin+h*Vec(x,y+1),v<0,false,0});
     }
   }
+  for(size_t row=stride_;row<tiles_.size();row+=stride_) {
+    int sum=0;
+    for(int x=1;x<stride_;++x) {
+      sum+=tiles_[row+x];
+      tiles_[row+x]=sum+tiles_[row+x-stride_];
+    }
+  }
+}
+
+bool Occupancy::hasRuns(double left,double right,int first,int last) const {
+  if(tiles_.empty() || first>last)return false;
+  // An interface on a grid line belongs to the unknown cell on either
+  // side. Include neighbouring columns even at a rounded grid boundary.
+  const auto& g=scene.grid;
+  const int x0=std::max(0,int(std::floor((left-g.origin.x())/g.resolution))-1)/tile;
+  const int x1=std::min(g.nx-1,int(std::floor((right-g.origin.x())/g.resolution))+1)/tile+1;
+  const int top=first/tile*stride_,bottom=(last/tile+1)*stride_;
+  return tiles_[bottom+x1]-tiles_[bottom+x0] > tiles_[top+x1]-tiles_[top+x0];
 }
 
 void Occupancy::resetDiagnostics() {
@@ -253,8 +310,13 @@ bool Occupancy::checkInterval(const std::vector<Vec>& seed,double begin,double e
     if(boundary-support[i]<=2*gap) { reason="unknown"; return false; }
     cut[i]=std::min(cut[i],boundary-gap);
   }
-  int first=std::max(0,int(floor((low.y()-hidden-g.origin.y()-2*gap)/g.resolution)));
-  int last=std::min(g.ny-1,int(floor((high.y()+hidden-g.origin.y()+2*gap)/g.resolution)));
+  // Runs are closed rectangles. At a grid line the adjacent row may touch
+  // the query at exactly the clearance threshold, just as on the x axis.
+  const int first=std::max(0,int(std::floor((low.y()-hidden-2*gap-g.origin.y())/g.resolution))-1);
+  int last=std::min(g.ny-1,int(std::floor((high.y()+hidden+2*gap-g.origin.y())/g.resolution))+1);
+  // 'hidden' bounds the radius of every static run and growing front.
+  // Map edges, moving tracks and corridor planes still apply in free space.
+  if(!hasRuns(low.x()-hidden-2*gap,high.x()+hidden+2*gap,first,last))last=-1;
   for(int y=first;y<=last;++y) for(auto& run:rows_[y]) {
     const double radius=run.frontier?std::max(ego+b.hidden_radius,hidden-run.approach):ego;
     const Vec& a=run.a;

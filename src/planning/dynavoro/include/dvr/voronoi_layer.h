@@ -209,6 +209,9 @@ public:
 
 private:
   friend struct TrialState;
+  template <typename Cell>
+  bool updateOccupancy(const std::vector<Cell>& cells, unsigned int width, unsigned int height,
+                       int occupied_value, bool report_runtime);
   bool planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double start_yaw, gvg::Deadline deadline);
   void publishVoronoiGrid();
   void publishDistanceCloud();
