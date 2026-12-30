@@ -40,56 +40,6 @@ TEST(LegacyPrediction, rejects_incomplete_data_then_recovers) {
   }
 }
 
-TEST(LegacySampling, ShortShotAndTriangularBraking) {
-  KinodynamicAstar2D planner;
-  planner.allocate_num_ = 0;
-  planner.start_vel_.setZero();
-  planner.max_vel_ = 2.;
-  planner.max_acc_ = 1.;
-  planner.ground_height_ = planner.expand_len_ = 0.;
-  planner.is_shot_succ_ = true;
-  for (const double length : {.001, .25}) {
-    planner.path_ = {{0., 0., 0.}, {0., length, 0.}, 1., 0};
-    planner.shot_len_ = length;
-    double step = .1;
-    const auto path = planner.getKinoTraj(step);
-    ASSERT_GE(path.size(), 2u);
-    EXPECT_TRUE(std::isfinite(step));
-    EXPECT_NEAR(path.back().x(), length, 1e-10);
-    EXPECT_EQ(planner.case_id_, 2);
-    EXPECT_NEAR(planner.calScaleFactor(planner.total_t_, 0., 1.), 1., 1e-12);
-    EXPECT_EQ(0., planner.calScaleFactor(-.01, 0., 1.));
-  }
-}
-
-TEST(LegacySampling, SampleCanCrossSeveralPrimitives) {
-  KinodynamicAstar2D planner;
-  planner.allocate_num_ = 0;
-  planner.start_vel_ = Vector3d::UnitX();
-  planner.max_vel_ = planner.max_acc_ = planner.wheel_base_ = 1.;
-  planner.expand_time_ = .1;
-  planner.ground_height_ = planner.shot_len_ = 0.;
-  planner.expand_len_ = 2.;
-  fast_planner::PathNode nodes[21];
-  for (int i = 0; i <= 20; ++i) {
-    nodes[i].state.setZero();
-    nodes[i].state.x() = .1 * i;
-    planner.path_nodes_.push_back(&nodes[i]);
-    if (!i) continue;
-    nodes[i].input = Vector3d::UnitX();
-    nodes[i].duration = .1;
-    nodes[i].parent = &nodes[i-1];
-    nodes[i].mid_states_ = {nodes[i-1].state, nodes[i].state};
-    nodes[i].mid_states_num_ = 2;
-  }
-  double step = .5;
-  const auto path = planner.getKinoTraj(step);
-  ASSERT_GE(path.size(), 3u);
-  EXPECT_NEAR(path[1].x(), .5, 1e-10);
-  EXPECT_NEAR(path[2].x(), 1., 1e-10);
-  EXPECT_NEAR(path.back().x(), 2., 1e-10);
-}
-
 // roscpp serializes value publications on its polling thread. Keep input and
 // monitor queues separate so checking the notification never re-enters the FSM.
 void drain(ros::CallbackQueue& queue) {
@@ -389,6 +339,270 @@ TEST_F(Legacy, legacy_tgh) {
   EXPECT_GT(duration, 0);
   ASSERT_GT(msg.yaw_pts.size(), 3u);
   EXPECT_NEAR(duration, msg.yaw_dt * (msg.yaw_pts.size() - 3), 1e-8);
+}
+
+TEST_F(Legacy, short_shot_and_triangular_braking) {
+  auto& planner = *manager().kino_path_finder_;
+  const Vector3d start(.05, .05, 0);
+  for (const double length : {.001, .25}) {
+    const Vector3d goal = start + length * Vector3d::UnitX();
+    planner.reset();
+    ASSERT_EQ(planner.REACH_END, planner.search(start, Vector3d::Zero(), Vector3d::Zero(), 0,
+                                               goal, Vector3d::Zero(), 0, false));
+    double step = .1;
+    const auto path = planner.getKinoTraj(step);
+    ASSERT_GE(path.size(), 2u);
+    EXPECT_NEAR((path.size() - 1) * step, 2. * std::sqrt(length), 1e-9);
+    EXPECT_NEAR(path.back().x(), goal.x(), 1e-10);
+    double invalid = -.01;
+    EXPECT_TRUE(planner.getKinoTraj(invalid).empty());
+  }
+}
+
+TEST_F(Legacy, sample_can_cross_several_primitives) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.max_tau_ = .1;
+  planner.shot_distance_ = .6;
+  ASSERT_EQ(planner.REACH_END, planner.search({.05, .05, 0}, Vector3d::UnitX(), Vector3d::Zero(), 0,
+                                             {2.05, .05, 0}, Vector3d::Zero(), 0, false));
+  double step = .5;
+  const auto path = planner.getKinoTraj(step);
+  ASSERT_GE(path.size(), 3u);
+  EXPECT_NEAR(path[1].x(), .55, 1e-9);
+  EXPECT_NEAR(path[2].x(), 1.05, 1e-9);
+  EXPECT_NEAR(path.back().x(), 2.05, 1e-9);
+}
+
+TEST_F(Legacy, kino_horizon_keeps_initial_acceleration_and_terminal_velocity) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.horizon_ = 1.;
+  planner.shot_distance_ = .2;
+  const Vector3d start(.05, .05, 0), goal(6.05, .05, 0);
+  planner.setGuidePath({start, goal});
+  ASSERT_EQ(planner.REACH_HORIZON, planner.search(start, {.4, 0, 0}, {.3, 0, 0}, 0,
+                                                 goal, Vector3d::Zero(), 0, true));
+  double dt = .01;
+  const auto samples = planner.getKinoTraj(dt);
+  ASSERT_GT(samples.size(), 4u);
+  EXPECT_NEAR(samples[1].x(), .05 + .4*dt + .15*dt*dt, 1e-9);
+  Path derivatives;
+  planner.getDerivatives(derivatives);
+  ASSERT_EQ(4u, derivatives.size());
+  EXPECT_NEAR(derivatives[2].x(), .3, 1e-9);
+  EXPECT_NEAR(derivatives[1].x(), (samples.back().x()-samples[samples.size()-2].x())/dt, dt);
+  EXPECT_GT(derivatives[1].norm(), .3);
+}
+
+// Exercise the same map, initialization and search entry point as the FSM.
+TEST_F(Legacy, kino_expands_acceleration_from_rest_and_preserves_time) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.show_search_tree_ = false;
+  planner.shot_distance_ = .6;
+  const Vector3d start(.05, .05, 0), goal(2.05, .05, 0);
+  planner.setGuidePath({start, {1.05, .05, 0}, goal});
+  ASSERT_EQ(planner.REACH_END, planner.search(start, Vector3d::Zero(), Vector3d::Zero(), 0,
+                                             goal, {.4, 0, 0}, 0, false));
+  const auto nodes = planner.getVisitedNodes();
+  ASSERT_GT(nodes.size(), 2u);
+  bool speed_only = false;
+  for (const auto* n : nodes) {
+    if (!n->parent) continue;
+    const auto& prev = n->parent->state;
+    const double v = n->state(3);
+    ASSERT_NEAR(v, prev(3) + n->input(0) * n->duration, 1e-9);
+    ASSERT_NEAR(n->time, n->parent->time + n->duration, 1e-9);
+    ASSERT_GE(v, -1e-10);
+    ASSERT_LE(v, 1. + 1e-10);
+    const double peak = std::max(v, prev(3));
+    ASSERT_LE(std::hypot(n->input(0), peak * peak * std::tan(n->input(1)) / .7), 1. + 1e-9);
+    if (n->index == n->parent->index && std::abs(v - prev(3)) > .05) speed_only = true;
+  }
+  EXPECT_TRUE(speed_only);
+  EXPECT_TRUE(planner.getSearchTree().empty());
+  double dt = .031;
+  const auto samples = planner.getKinoTraj(dt);
+  ASSERT_GT(samples.size(), 3u);
+  EXPECT_TRUE(samples.front().isApprox(start));
+  EXPECT_LT((samples.back() - goal).norm(), 1e-8);
+  EXPECT_LE((samples[1] - samples[0]).norm(), .5 * dt * dt + 1e-9);
+  for (size_t i = 2; i < samples.size(); ++i) {
+    ASSERT_LE((samples[i] - samples[i-1]).norm(), dt + 1e-9);
+    ASSERT_LE((samples[i] - 2*samples[i-1] + samples[i-2]).norm(), dt * dt + 1e-9);
+  }
+  double ts = .17;
+  Path sparse, derivatives;
+  planner.getSamples(ts, sparse, derivatives);
+  ASSERT_GE(sparse.size(), 2u);
+  EXPECT_NEAR(ts * (sparse.size()-1), dt * (samples.size()-1), 1e-9);
+  ASSERT_EQ(4u, derivatives.size());
+  EXPECT_TRUE(derivatives[0].isZero(1e-9));
+  EXPECT_NEAR(derivatives[1].x(), .4, 1e-9);
+  EXPECT_LE(derivatives[2].norm(), 1. + 1e-9);
+  EXPECT_LE(derivatives[3].norm(), 1. + 1e-9);
+}
+
+TEST_F(Legacy, kino_rejects_infeasible_braking_and_invalid_boundary_states) {
+  auto& planner = *manager().kino_path_finder_;
+  auto attempt = [&](double distance, double v0, double vf) {
+    planner.reset();
+    return planner.search({.05, .05, 0}, {v0, 0, 0}, Vector3d::Zero(), 0,
+                          {.05+distance, .05, 0}, {vf, 0, 0}, 0, false);
+  };
+  // At 1 m/s braking with at most 1 m/s² takes at least 0.5 m.
+  EXPECT_EQ(planner.REACH_END, attempt(.5, 1., 0.));
+  EXPECT_EQ(planner.NO_PATH, attempt(.3, 1., 0.));
+  double dt = .1;
+  EXPECT_TRUE(planner.getKinoTraj(dt).empty());
+  EXPECT_EQ(planner.NO_PATH, attempt(.3, 0., 1.));
+  EXPECT_EQ(planner.NO_PATH, attempt(2., 1.01, 0.));
+  EXPECT_EQ(planner.NO_PATH, attempt(2., 0., 1.01));
+  EXPECT_EQ(planner.NO_PATH, attempt(2., -.5, 0.));
+  setDistance(.85, .05, .1);
+  EXPECT_EQ(planner.NO_PATH, attempt(.8, 0., 0.));
+}
+
+TEST_F(Legacy, kino_turn_limits_total_acceleration_and_hits_pose) {
+  auto& planner = *manager().kino_path_finder_;
+  const Vector3d goal(2.05, 2.05, 0);
+  ASSERT_EQ(planner.REACH_END, planner.search({.05, .05, 0}, Vector3d::Zero(), Vector3d::Zero(), 0,
+                                             goal, {0, .3, 0}, M_PI_2, false));
+  double dt = .013;
+  const auto samples = planner.getKinoTraj(dt);
+  ASSERT_GT(samples.size(), 10u);
+  EXPECT_LT((samples.back() - goal).norm(), 1e-8);
+  for (size_t i = 2; i < samples.size(); ++i) {
+    ASSERT_LE((samples[i] - 2*samples[i-1] + samples[i-2]).norm(), dt*dt + 1e-9);
+  }
+  Path derivatives;
+  planner.getDerivatives(derivatives);
+  ASSERT_EQ(4u, derivatives.size());
+  EXPECT_LT((derivatives[1] - Vector3d(0, .3, 0)).norm(), 1e-8);
+}
+
+TEST_F(Legacy, kino_dynamic_checks_use_the_requested_clock) {
+  auto& planner = *manager().kino_path_finder_;
+  auto prediction = std::make_shared<std::vector<fast_planner::PolynomialPrediction>>(1);
+  auto& box = prediction->front();
+  box.polys.resize(3, Eigen::Matrix<double, 6, 1>::Zero());
+  box.polys[0](0) = .05;
+  box.polys[1](0) = .05;
+  box.polys[1](1) = 1.;
+  manager().edt_environment_->setObjPrediction(prediction);
+  manager().edt_environment_->setObjScale(std::make_shared<Path>(1, Vector3d(.2, .2, .2)));
+  auto attempt = [&](double stamp) {
+    planner.reset();
+    return planner.search({.05, .05, 0}, Vector3d::Zero(), Vector3d::Zero(), 0,
+                          {.85, .05, 0}, Vector3d::Zero(), 0, false, true, stamp);
+  };
+  EXPECT_EQ(planner.NO_PATH, attempt(-1.));
+  EXPECT_EQ(planner.REACH_END, attempt(2.));
+}
+
+TEST_F(Legacy, kino_low_speed_initial_motion_and_short_stops) {
+  auto& planner = *manager().kino_path_finder_;
+  const Vector3d start(.05, .05, 0);
+  auto approach = [&](double v, double distance) {
+    return planner.search(start, {v, 0, 0}, Vector3d::Zero(), 0,
+                          {.05+distance, .05, 0}, Vector3d::Zero(), 0, true);
+  };
+  // The initial 0.02 m of coasting stays in the start cell.
+  EXPECT_EQ(planner.REACH_END, approach(.1, 1.));
+  EXPECT_EQ(planner.NO_PATH, approach(1., .1));
+  EXPECT_EQ(planner.REACH_END, approach(0., 0.));
+  double dt = .1;
+  const auto path = planner.getKinoTraj(dt);
+  ASSERT_EQ(1u, path.size());
+  EXPECT_EQ(start, path.front());
+}
+
+TEST_F(Legacy, kino_can_brake_before_a_close_turn) {
+  auto& planner = *manager().kino_path_finder_;
+  // At 1 m/s the minimum-radius turn exceeds the acceleration limit.
+  // There is space to brake on a straight prefix before the turn.
+  const Vector3d goal(.45 + std::sin(.5), .05 + 1. - std::cos(.5), 0);
+  ASSERT_EQ(planner.REACH_END, planner.search({.05, .05, 0}, Vector3d::UnitX(),
+      Vector3d::Zero(), 0, goal, Vector3d::Zero(), .5, false));
+  double dt = .02;
+  const auto path = planner.getKinoTraj(dt);
+  ASSERT_GE(path.size(), 3u);
+  // Coasting initially is allowed. Slow down before leaving the straight
+  // section and avoid a longer Dubins loop after passing the turning point.
+  double length = 0.;
+  bool braked_before_turn = false;
+  for (size_t i = 1; i < path.size(); ++i) {
+    const double ds = (path[i] - path[i-1]).norm();
+    length += ds;
+    if (std::abs(path[i].y() - .05) < 1e-8 && ds/dt < .95) braked_before_turn = true;
+    if (i >= 2) {
+      ASSERT_LE((path[i] - 2*path[i-1] + path[i-2]).norm(), dt*dt + 1e-9);
+    }
+  }
+  EXPECT_TRUE(braked_before_turn);
+  EXPECT_LT(length, 1.);
+  EXPECT_LT((path.back()-goal).norm(), 1e-7);
+}
+
+TEST_F(Legacy, kino_reverse_keeps_signed_velocities) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.reverse_enable_ = true;
+  planner.shot_distance_ = .8;
+  const Vector3d goal(-1.95, .05, 0);
+  ASSERT_EQ(planner.REACH_END, planner.search({.05, .05, 0}, {-.3, 0, 0},
+      Vector3d::Zero(), 0, goal, {-.2, 0, 0}, 0, false));
+  Path path, derivatives;
+  double dt = .03;
+  planner.getSamples(dt, path, derivatives);
+  ASSERT_GE(path.size(), 3u);
+  ASSERT_EQ(4u, derivatives.size());
+  EXPECT_NEAR(derivatives[0].x(), -.3, 1e-9);
+  EXPECT_NEAR(derivatives[1].x(), -.2, 1e-9);
+  EXPECT_NEAR(path.back().x(), goal.x(), 1e-8);
+  for (size_t i=1; i<path.size(); ++i) EXPECT_LE(path[i].x(), path[i-1].x());
+}
+
+TEST_F(Legacy, kino_crossing_obstacle_changes_arrival_time) {
+  auto& planner = *manager().kino_path_finder_;
+  auto prediction = std::make_shared<std::vector<fast_planner::PolynomialPrediction>>(1);
+  auto& box = prediction->front();
+  box.polys.resize(3, Eigen::Matrix<double, 6, 1>::Zero());
+  box.polys[0](0) = .55;
+  box.polys[1](0) = -2.95;
+  box.polys[1](1) = 3.;
+  manager().edt_environment_->setObjPrediction(prediction);
+  manager().edt_environment_->setObjScale(std::make_shared<Path>(1, Vector3d(.1, .4, .2)));
+  const Vector3d start(.05, .05, 0), goal(1.05, .05, 0);
+  // Earliest arrival would cross x=.55 at t=1, exactly as the box passes.
+  ASSERT_EQ(planner.REACH_END, planner.search(start, Vector3d::Zero(), Vector3d::Zero(), 0,
+                                             goal, Vector3d::Zero(), 0, false, true, 0.));
+  double dt = .01;
+  auto path = planner.getKinoTraj(dt);
+  ASSERT_GT(path.size(), 2u);
+  EXPECT_GT((path.size()-1)*dt, 2.01);
+  for (size_t i=0; i<path.size(); ++i)
+    ASSERT_GE(manager().edt_environment_->evaluateCoarseEDT(path[i], i*dt, true), .2 - 1e-8);
+}
+
+TEST_F(Legacy, kino_steers_around_blocked_direct_connection) {
+  auto& planner = *manager().kino_path_finder_;
+  const Vector3d start(.05, .05, 0), goal(4.05, .05, 0);
+  // The straight connector crosses a blocked rectangle. Use the same
+  // control discretization and steering costs as the vehicle launch.
+  planner.acc_discrete_num_ = 2;
+  planner.steering_penalty_ = planner.steering_change_penalty_ = 1.;
+  planner.setGuidePath({start, {1.75, .8, 0}, {2.35, .8, 0}, goal});
+  for (double x : {1.95, 2.05, 2.15})
+    for (double y : {-.15, -.05, .05, .15, .25}) setDistance(x, y, .1);
+  ASSERT_EQ(planner.REACH_END, planner.search(start, Vector3d::Zero(), Vector3d::Zero(), 0,
+                                             goal, Vector3d::Zero(), 0, true));
+  double dt = .01;
+  const auto path = planner.getKinoTraj(dt);
+  ASSERT_GT(path.size(), 2u);
+  EXPECT_FALSE(planner.getSearchTree().empty());
+  EXPECT_LT((path.back()-goal).norm(), 1e-7);
+  for (size_t i=2; i<path.size(); ++i) {
+    ASSERT_GE(map().getDistance2D(path[i]), .2);
+    ASSERT_LE((path[i]-2*path[i-1]+path[i-2]).norm(), dt*dt+1e-9);
+  }
 }
 
 TEST_F(Legacy, legacy_clearance) {

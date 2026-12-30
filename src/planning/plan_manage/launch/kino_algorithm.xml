@@ -156,7 +156,8 @@
 
     <param name="search_2D/steering_angle" value="$(arg max_steering_angel_)" type="double"/>
     <param name="search_2D/steering_angle_discrete_num" value="3" type="int"/>
-    <param name="search_2D/vel_discrete_num" value="1" type="int"/>
+    <param name="search_2D/vel_resolution" value="0.1" type="double"/>
+    <param name="search_2D/acc_discrete_num" value="2" type="int"/>
     <param name="search_2D/wheel_base" value="$(arg wheel_base_)" type="double"/>
     <param name="search_2D/steering_penalty" value="1.0" type="double"/>
     <param name="search_2D/steering_change_penalty" value="1.0" type="double"/>

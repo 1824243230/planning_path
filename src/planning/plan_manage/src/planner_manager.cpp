@@ -363,19 +363,14 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   kino_path_finder_->reset();
   kino_path_finder_->setGuidePath(guide_path_last);
   int status = kino_path_finder_->search(start_pt, start_vel, start_acc, start_yaw(0), end_pt, end_vel, end_yaw(0), true);
-  if (status == KinodynamicAstar::NO_PATH) 
-  {
+  if (status == KinodynamicAstar2D::NO_PATH) {
     cout << "[kino replan]: kinodynamic search fail!" << endl;
 
-    // retry searching with discontinuous initial state
-    // 如果是连续初始状态搜索，需要给定初始状态，由可能找不到可行的路径，搜索就要尝试不同的初始状态来搜索
-    // 这个主要是给（主要触发）是在由悬停状态开始搜索的时候，如果在飞行过程中进行搜索，似乎都不需要二次搜索
-    // 可以从traj_cmd期望的轨迹看到，如果是飞行过程中进行搜索，轨迹都是连续的；而如果是悬停状态开始搜索，则轨迹是不连续的
-    // 这里的初始状态都是在每次调用search时计算的，如果时悬停状态，加速度是0，所以很有可能搜索不到路径
+    // 重试时允许重新选择首段控制，保持相同的起始位置、航向和速度。
     kino_path_finder_->reset();
     status = kino_path_finder_->search(start_pt, start_vel, start_acc, start_yaw(0), end_pt, end_vel, end_yaw(0), false);
 
-    if (status == KinodynamicAstar::NO_PATH) {
+    if (status == KinodynamicAstar2D::NO_PATH) {
       cout << "[kino replan]: Can't find path!! in retry." << endl;
       return false;
     } else {
@@ -400,8 +395,7 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
     }
   }
   plan_data_.visited_nodes = visited_nodes;
-  // if(kino_path_finder_->showSearchTree())
-    plan_data_.search_tree = kino_path_finder_->getSearchTree();
+  plan_data_.search_tree = kino_path_finder_->getSearchTree();
   double delta_t_geo = 0.1;
   plan_data_.kino_path_ = kino_path_finder_->getKinoTraj(delta_t_geo);
   if (plan_data_.kino_path_.size() < 2 || !std::isfinite(delta_t_geo) || delta_t_geo <= 0)
@@ -419,41 +413,12 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   // plan_data_.jps_path_ =  kino_path_finder_->getJpsPath();
   t_search = (ros::Time::now() - t1).toSec();
   t1                    = ros::Time::now(); //更新当前时间
-  // 这里要改成手动的了，不要再getSamples
-  // parameterize the path to bspline
+  // 按原始搜索时长等间隔采样，保留视野边界处的实际速度和加速度。
+  if (!(pp_.max_vel_ > 0 && pp_.ctrl_pt_dist > 0)) return false;
+  double ts = pp_.ctrl_pt_dist / pp_.max_vel_;
+  if (!std::isfinite(ts) || ts <= 0) return false;
   vector<Eigen::Vector3d> point_set, start_end_derivatives;
-  double ts;
-  if(only2D_)
-  {
-    const auto& path = plan_data_.kino_path_;
-    if (!(pp_.max_vel_ > 0 && pp_.ctrl_pt_dist > 0)) return false;
-    const double stride = std::ceil(pp_.ctrl_pt_dist / pp_.max_vel_ / delta_t_geo + 1e-3);
-    if (!std::isfinite(stride)) return false;
-    const size_t skip = std::min<double>(stride, path.size() - 1);
-    ts = skip * delta_t_geo;
-    for (size_t i = 0; i < path.size() - 1; i += skip)
-      point_set.push_back(path[i]);
-    // Always include the destination, even for paths shorter than one stride.
-    point_set.push_back(path.back());
-    kino_path_finder_->getDerivatives(start_end_derivatives);
-    if (start_end_derivatives.size() != 4) return false;
-    if(status != KinodynamicAstar::REACH_END)
-    {
-      Eigen::Vector3d end_yaw = plan_data_.kino_path_[plan_data_.kino_path_.size() - 1] - plan_data_.kino_path_[plan_data_.kino_path_.size() - 2];
-      if (end_yaw.norm() <= 1e-9) return false;
-      start_end_derivatives[1] = end_yaw.normalized() * 0.1;
-    }
-    // ROS_WARN("!!!!!!!!!!!!!!!!!1");
-    // for(const auto & vec : start_end_derivatives)
-    //   std::cout << vec.transpose() << std::endl;
-  }
-  else
-  {
-    ts = pp_.ctrl_pt_dist / pp_.max_vel_;//为什么是这两个数相除？，现在ts为0.5/3.0 = 0.16667s
-    // getKinoTraj和getSamples都是按照时间间隔获取轨迹，而且如果ts相同，那么获得的点是一样的
-    // getKinoTraj是用来可视化，所以点更加密集；getSamples是用来生成B样条轨迹的控制点，所以稀疏一点
-    kino_path_finder_->getSamples(ts, point_set, start_end_derivatives);    
-  }
+  kino_path_finder_->getSamples(ts, point_set, start_end_derivatives);
 
   // 用拟合的方法，通过SamplePoints来生成控制点
   // 这里是限制了起点和终点的位置、速度和加速度
@@ -494,10 +459,6 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
 
   int cost_function = BsplineOptimizer::NORMAL_PHASE;
 
-  if (status != KinodynamicAstar::REACH_END) {
-    // cost_function |= BsplineOptimizer::ENDPOINT;
-  }
-
   ros::Time opt_t1, opt_t2, opt_t3, opt_t4, opt_t5, opt_t6;
   opt_t1 = ros::Time::now();
   auto ctrl_pts_before = ctrl_pts;
@@ -535,7 +496,7 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
     // ROS_WARN_STREAM("fix_num: " << fix_num_start << ", " << fix_num_end);
     fix_num_start = std::max(6, std::min(9, fix_num_start));
     fix_num_end = std::max(6, std::min(9, fix_num_end));   
-    if (status != KinodynamicAstar::REACH_END) {
+    if (status != KinodynamicAstar2D::REACH_END) {
       fix_num_end = -1;
       // cost_function |= BsplineOptimizer::ENDPOINT;
     }
@@ -1047,17 +1008,14 @@ void FastPlannerManager::planYaw(const Eigen::Vector3d& start_yaw, const Eigen::
     Eigen::Vector3d pf = pos.evaluateDeBoorT(tf);//pc和pf是两个路径点
     Eigen::Vector3d pd = pf - pc;
 
-    Eigen::Vector3d waypt;
-    // 如果是已经到终点了
+    // 等待时保持上一航向，起步前使用车辆初始航向。
+    Eigen::Vector3d waypt(last_yaw_record, 0.0, 0.0);
     if (pd.norm() > 1e-6) {
       waypt(0) = atan2(pd(1), pd(0));
-      waypt(1) = waypt(2) = 0.0;
       calcNextYaw(last_yaw, waypt(0));
       if((waypt(0) - last_yaw_record) < -1.5 * M_PI) waypt(0) += 2*M_PI;
       else if((waypt(0) - last_yaw_record) > 1.5 * M_PI) waypt(0) -= 2*M_PI;
       last_yaw_record = waypt(0);
-    } else {
-      waypt = waypts.back();
     }
     // std::cout << "yaw: " << waypt(0) << std::endl;
     waypts.push_back(waypt);

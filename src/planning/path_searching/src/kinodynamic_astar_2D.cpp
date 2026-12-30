@@ -22,1027 +22,530 @@
 */
 
 #include <path_searching/kinodynamic_astar_2D.h>
-#include <sstream>
+#include <path_searching/dubins.h>
+
 #include <algorithm>
-#include <plan_env/sdf_map.h>
+#include <cmath>
+#include <limits>
+#include <queue>
+#include <unordered_map>
 
-using namespace std;
-using namespace Eigen;
+namespace fast_planner {
+namespace {
+constexpr double eps = 1e-9;
 
-template<typename T> 
-Eigen::Matrix<T, 2, 1> Vec3ToVec2(const Eigen::Matrix<T, 3, 1>& vec3) 
-{
-  return vec3.head(2); 
-}
+Eigen::Vector2d heading(double yaw) { return {std::cos(yaw), std::sin(yaw)}; }
 
-template<typename T> 
-Eigen::Matrix<T, 3, 1> Vec2ToVec3(const Eigen::Matrix<T, 2, 1>& vec2) 
-{
-  return Eigen::Matrix<T, 3, 1>(vec2(0), vec2(1), 0); 
-}
-
-double Mod2Pi(const double &x) {
-    double v = fmod(x, 2 * M_PI);
-      if (v < -M_PI) {
-        v += 2.0 * M_PI;
-    } else if (v > M_PI) {
-        v -= 2.0 * M_PI;
-    }
-    return v;
-}
-
-std::vector<double> computePathDis(const std::vector<Eigen::Vector3d>& path) {
-    std::vector<double> distances(path.size(), 0.0);
-    // 从倒数第二个点开始，往前累加路径距离
-    for (int i = path.size() - 2; i >= 0; --i) {
-        // 计算当前点和下一个点之间的欧氏距离
-        double segmentDistance = (path[i + 1] - path[i]).norm();
-        
-        // 当前点到终点的距离 = 下一个点到终点的距离 + 当前段的距离
-        distances[i] = distances[i + 1] + segmentDistance;
-    }
-    return distances;
-}
-
-namespace fast_planner
-{
-KinodynamicAstar2D::~KinodynamicAstar2D()
-{
-  for (int i = 0; i < allocate_num_; ++i)
-  {
-    delete path_node_pool_[i];
+// Store priorities by value: reducing an OPEN node's cost must not change
+// an existing heap entry in place. Obsolete entries are skipped when popped.
+struct Entry {
+  double f, g;
+  PathNodePtr node;
+  bool operator<(const Entry& other) const {
+    return f == other.f ? g < other.g : f > other.f;
   }
+};
+
+bool positive(double x) { return x > 0. && std::isfinite(x); }
+}  // namespace
+
+void KinodynamicAstar2D::setParam(ros::NodeHandle& nh) {
+  ros::NodeHandle p(nh, "search_2D");
+  max_tau_ = p.param("max_tau", .4);
+  init_max_tau_ = p.param("init_max_tau", max_tau_);
+  max_vel_ = p.param("max_vel", -1.);
+  max_acc_ = p.param("max_acc", -1.);
+  w_time_ = p.param("w_time", 10.);
+  horizon_ = p.param("B_Spline_LocalPlanner", true) ? p.param("horizon", 7.) : 2.;
+  resolution_ = p.param("resolution_astar", .1);
+  yaw_resolution_ = p.param("yaw_resolution", 10.) * M_PI / 180.;
+  vel_resolution_ = p.param("vel_resolution", .1);
+  time_resolution_ = p.param("time_resolution", .8);
+  lambda_heu_ = p.param("lambda_heu", 1.);
+  allocate_num_ = p.param("allocate_num", 100000);
+  check_num_ = p.param("check_num", 5);
+  obs_dis_ = p.param("obs_dis", .2);
+  steering_radian_ = p.param("steering_angle", 30.) * M_PI / 180.;
+  steering_angle_discrete_num_ = p.param("steering_angle_discrete_num", 2);
+  acc_discrete_num_ = p.param("acc_discrete_num", p.param("vel_discrete_num", 1));
+  wheel_base_ = p.param("wheel_base", .8);
+  steering_penalty_ = p.param("steering_penalty", 1.3);
+  steering_change_penalty_ = p.param("steering_change_penalty", 1.5);
+  reversing_penalty_ = p.param("reversing_penalty", 2.);
+  shot_distance_ = p.param("shot_distance", 5.);
+  expand_time_ = p.param("expand_time", .1);
+  show_search_tree_ = p.param("show_search_tree", true);
+  reverse_enable_ = p.param("reverse_enable", false);
 }
 
-// init是表明是不是这一次搜索的第一次。
-// dynamic是说是不是要把时间也考虑为状态量，一般就考虑x,y,z
-// 这个接口，2D和3D要一致，但是进来之后，先处理一下
-int KinodynamicAstar2D::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v, Eigen::Vector3d start_a, double start_yaw,
-                               Eigen::Vector3d end_pt, Eigen::Vector3d end_v, double end_yaw, bool init, bool dynamic, double time_start, bool gen_search)
-{
-  // // ------------现在用topo路径替换JPS来做搜索引导，但是依然使用jps_path_finder_里面的辅助函数--------
-  if(topo_path_.size() >= 2)
-  {
-    // for(const auto pt : topo_path_) std::cout << pt.transpose() << std::endl;
+void KinodynamicAstar2D::init() {
+  reset();
+  path_node_pool_.clear();
+  if (!edt_environment_ || !edt_environment_->sdf_map_ || allocate_num_ <= 0 ||
+      check_num_ <= 0 || steering_angle_discrete_num_ <= 0 || acc_discrete_num_ <= 0 ||
+      !positive(steering_radian_) || steering_radian_ >= M_PI_2 ||
+      !(obs_dis_ >= 0.) || !(shot_distance_ >= 0.) || !(lambda_heu_ >= 0.) ||
+      !std::isfinite(shot_distance_ + obs_dis_ + lambda_heu_)) return;
+  for (double x : {max_vel_, max_acc_, max_tau_, init_max_tau_, wheel_base_, w_time_,
+                   resolution_, vel_resolution_, yaw_resolution_, time_resolution_, horizon_,
+                   expand_time_, steering_penalty_, steering_change_penalty_, reversing_penalty_})
+    if (!positive(x)) return;
+  steering_radius_ = wheel_base_ / std::tan(steering_radian_);
+  Eigen::Vector3d size;
+  edt_environment_->getMapRegion(origin_, size);
+  path_node_pool_.resize(allocate_num_);
+}
 
-    // 如果输入的path是稀疏的离散点，则需要下面的稠密处理
-    // jps_path_finder_->reset();
-    // jps_path_finder_->arrangePath(topo_path_);
-    // jps_path_finder_->setZ(start_pt(2));
-    // auto topo_path_points = jps_path_finder_->getJpsPathPoints();
-    // topo_path_distance_ = jps_path_finder_->getJpsPathDistance();
+void KinodynamicAstar2D::reset() {
+  trajectory_.clear();
+  use_node_num_ = 0;
+}
 
-    // 换了一种guide 路径生成方式，这里输入的直接就是稠密离散的路径点
-    const auto& topo_path_points = topo_path_;
-    topo_path_distance_ = computePathDis(topo_path_points);
-
-    pcl::PointCloud<pcl::PointXY>::Ptr path_cloud(new pcl::PointCloud<pcl::PointXY>);
-    pcl::PointXY tmpPoint;    
-    for(const auto& topo_path_point : topo_path_points)
-    {
-      tmpPoint.x = topo_path_point(0);
-      tmpPoint.y = topo_path_point(1);
-      path_cloud->points.emplace_back(tmpPoint);
-      // std::cout << topo_path_point.transpose() << std::endl;
-    }
-    JPSPathKdTree.setInputCloud(path_cloud);
+void KinodynamicAstar2D::prepareGuide() {
+  topo_path_distance_.clear();
+  if (topo_path_.size() < 2) return;
+  pcl::PointCloud<pcl::PointXY>::Ptr cloud(new pcl::PointCloud<pcl::PointXY>);
+  for (const auto& p : topo_path_) {
+    if (!p.allFinite()) return;
+    pcl::PointXY point;
+    point.x = p.x();
+    point.y = p.y();
+    cloud->push_back(point);
   }
-  start_pt_ = start_pt;
-  start_yaw_ = start_yaw;
-  end_yaw_ = end_yaw;
-  start_vel_ = start_v;
-  start_acc_ = start_a;
-  ground_height_ = start_pt(2);
-  PathNodePtr cur_node = path_node_pool_[0];
-  cur_node->parent = NULL;
-  cur_node->state.head(2) = start_pt.head(2);
-  cur_node->state(2) = start_yaw;
-  cur_node->state(3) = start_v.norm();
-  cur_node->index = stateToIndex(cur_node->state.head(3));
-  cur_node->g_score = 0.0;
-  cur_node->steering_grade = 0;
-  // 起点就是在障碍物里面的
-  if(edt_environment_->sdf_map_->getInflateOccupancy2D(start_pt.head(2)) == 1)
-  {
-    ROS_ERROR("the start point is in obsctal");
-  }
+  guide_tree_.setInputCloud(cloud);
+  topo_path_distance_.resize(topo_path_.size(), 0.);
+  for (size_t i = topo_path_.size() - 1; i > 0; --i)
+    topo_path_distance_[i-1] = topo_path_distance_[i] +
+                               (topo_path_[i] - topo_path_[i-1]).head<2>().norm();
+}
 
-  Eigen::VectorXd end_state(6);
-  Eigen::Vector3i end_index;
-  double time_to_goal;
-
-  end_state.head(2) = end_pt.head(2);
-  end_state(2) = end_yaw;
-  end_state(3) = end_v.norm();
-  end_index = stateToIndex(end_state.head(3));
-  cur_node->f_score = lambda_heu_ * estimateHeuristic(cur_node->state, end_state, time_to_goal) + 0.0;
-  cur_node->node_state = IN_OPEN_SET;
-  open_set_.push(cur_node);
-  use_node_num_ += 1;
-
-  if (dynamic)
-  {
-    time_origin_ = time_start;
-    cur_node->time = time_start;
-    cur_node->time_idx = timeToIndex(time_start);
-    expanded_nodes_.insert(cur_node->index, cur_node->time_idx, cur_node);
-    // cout << "time start: " << time_start << endl;
-  }
-  else
-    expanded_nodes_.insert(cur_node->index, cur_node);
-
-  // 通过上一次搜索所用的节点数来判断是否遇到了U型墙
-  PathNodePtr neighbor = NULL;
-  PathNodePtr terminate_node = NULL;
-  bool init_search = init;
-  bool init_expand = true;
-  // 最终达到终点一定要通过oneshot完成
-  const int tolerance_dis = ceil(1 / resolution_);
-  // const int tolerance_yaw = ceil(1 / );
-
-  vector<Eigen::Matrix<double, 6, 1>> mid_states_tmp;
-  mid_states_tmp.resize(mid_states_size_);
-  // main loop
-  while (!open_set_.empty())
-  {
-    cur_node = open_set_.top();
-
-    // 上面判断到达终点的条件，以及oneshot的触发全部需要修改
-    // 注意终止条件：1.到达horizon；2.oneshot成功；3.oneshot没有成功，但是达到了end附近（说明就无法one shot了）
-    // TODO: 这里不对，终止条件只有到达horizon和near_end，只有在这两个条件下才会触发one shot。
-    // 但其实one shot应该更多地被触发
-    bool reach_horizon = (cur_node->state.head(2) - start_pt.head(2)).norm() >= ((topo_path_.size() >= 2) ? horizon_ : 2.0);
-    bool near_end = abs(cur_node->index(0) - end_index(0)) <= tolerance_dis &&
-                    abs(cur_node->index(1) - end_index(1)) <= tolerance_dis;
-    bool need_shot = (cur_node->state.head(2) - end_state.head(2)).norm() <= shot_distance_;
-    need_shot = need_shot && (!init_search ); //这里可能再加一个限制
-    if(reach_horizon || need_shot)
-    {
-      if(need_shot)
-      {
-        estimateHeuristic(cur_node->state, end_state, time_to_goal);
-        // ROS_WARN_STREAM("[Shot] Start state: " << cur_node->state.transpose() << ".");
-        // ROS_WARN_STREAM("[Shot]   End state: " << end_state.transpose() << ".");
-        //只在终点附近才OneShot，附近的范围是4m范围，其实不算小了。如果成功，就设置了is_shot_succ_为true
-        computeShotTraj(cur_node->state, end_state, time_to_goal);        
-      }       
-      if(is_shot_succ_)
-      {
-          terminate_node = cur_node;
-          retrievePath(terminate_node);//就是回溯出路径 
-          std::cout << "reach end, ";
-          cout << "use node num: " << use_node_num_ << endl;
-          use_node_num_last_ = use_node_num_;
-          return REACH_END;
-      }
-      else
-      {
-        if(reach_horizon)
-        {
-          terminate_node = cur_node;
-          retrievePath(terminate_node);//就是回溯出路径
-          std::cout << "reach horizon, ";
-          cout << "use node num: " << use_node_num_ << endl;
-          use_node_num_last_ = use_node_num_;
-          return REACH_HORIZON;
-        }
-        if(near_end)
-        {
-          terminate_node = cur_node;
-          retrievePath(terminate_node);//就是回溯出路径
-          if (cur_node->parent != NULL)//已经到达终点附近
-          {
-            std::cout << "near end, ";
-            cout << "use node num: " << use_node_num_ << endl;
-            use_node_num_last_ = use_node_num_;
-            return NEAR_END;
-          }
-          else
-          {
-            std::cout << "no path, ";
-            cout << "use node num: " << use_node_num_ << endl;
-            use_node_num_last_ = use_node_num_;
-            return NO_PATH;
-          }
+double KinodynamicAstar2D::estimateHeuristic(const State& state, const State& goal) const {
+  double distance = (goal - state).head<2>().norm();
+  if (!topo_path_distance_.empty()) {
+    pcl::PointXY query;
+    query.x = state.x();
+    query.y = state.y();
+    std::vector<int> index(1);
+    std::vector<float> squared(1);
+    if (guide_tree_.nearestKSearch(query, 1, index, squared) == 1) {
+      // Project onto the adjacent edges to avoid jumps between sparse guide points.
+      const size_t nearest = index.front();
+      double best = std::numeric_limits<double>::infinity(), remaining = 0.;
+      for (size_t i = std::max<size_t>(1, nearest);
+           i <= nearest + 1 && i < topo_path_.size(); ++i) {
+        const Eigen::Vector2d edge = (topo_path_[i] - topo_path_[i-1]).head<2>();
+        const Eigen::Vector2d offset = state.head<2>() - topo_path_[i-1].head<2>();
+        const double t = std::clamp(offset.dot(edge) / std::max(eps, edge.squaredNorm()), 0., 1.);
+        const double d = (offset - t * edge).norm();
+        if (d < best) {
+          best = d;
+          remaining = topo_path_distance_[i] + (1. - t) * edge.norm();
         }
       }
+      distance = std::max(distance, remaining + best);
     }
-
-    open_set_.pop();
-    cur_node->node_state = IN_CLOSE_SET;
-    iter_num_ += 1;
-
-    Eigen::Matrix<double, 6, 1> cur_state = cur_node->state;
-    Eigen::Matrix<double, 6, 1> pro_state;//lattice的状态
-    vector<PathNodePtr> tmp_expand_nodes; //当前节点扩展时产生的新节点
-    Eigen::Vector2d um;
-    double pro_t;                  //pro_t，记录扩展的节点到起点的总时间
-    vector<Eigen::Vector2d> inputs;//计算前向latteice的话，输入就是三轴加速度和dt
-    vector<double> durations;
-    int tmp_steering_grade;
-    // TODO: 把速度离散也考虑进去or考虑不同的时间？
-    // REVERSE
-    // 这个是不是应该和左右脚有关呢？比如规划的时候正在迈左脚，或在右脚的落脚姿态是朝右，那么接下来的一步要么向前要么向右，不能向左？
-    if (init_search)
-    {     
-      // for (int i = -steering_angle_discrete_num_; i <= steering_angle_discrete_num_; ++i)
-      // {
-      //   um << cur_node->state(3), steering_angle_rads_[i + steering_angle_discrete_num_];
-      //   inputs.push_back(um);
-      // }  
-      um << cur_node->state(3), 0.0;
-      inputs.push_back(um);
-      // durations.push_back(init_max_tau_);
-      if(start_v.norm() >= 0.7 * max_vel_) durations.push_back(static_cast<int>(floor(5 * init_max_tau_)) * 0.1);
-      else durations.push_back(static_cast<int>(floor(5 * init_max_tau_)) * 0.1);
-      // inputs.push_back(Eigen::Vector2d(max_vel_, steering_angle_rads_[cur_node->steering_grade + steering_angle_discrete_num_]));
-      // durations.push_back(max_tau_);
-      init_search = false; /////////--------!!!---------------注意，这里在经过一轮init_search之后就已经设置为false了
-                           /////////这就是我想要的，当机器人正在运行的过程中，刚开始的几次搜索就应该沿着机器人当前状态进行，后面的可以变化
-    }
-    else
-    {
-      for (int i = -steering_angle_discrete_num_; i <= steering_angle_discrete_num_; ++i)
-      {
-        um << max_vel_, steering_angle_rads_[i + steering_angle_discrete_num_];
-        inputs.push_back(um);
-        // TODO：REVERSE
-        if(reverse_enable_)
-        {
-          um << -max_vel_, steering_angle_rads_[i + steering_angle_discrete_num_];
-          inputs.push_back(um);
-        }
-      }
-      durations.push_back(max_tau_);
-      durations.push_back(static_cast<int>(floor(5 * max_tau_)) * 0.1);
-      // durations.push_back(0.5 * max_tau_);
-    }
-
-    // 扩展节点
-    // cout << "cur state:" << cur_state.head(3).transpose() << endl;
-    for (int i = 0; i < inputs.size(); ++i)
-      for (int j = 0; j < durations.size(); ++j)
-      {
-        um = inputs[i];
-        double tau = durations[j];
-        if(std::abs(um(1)) > 40/57.3) tau = static_cast<int>(floor(5 * init_max_tau_)) * 0.1;///----待修改!!
-
-        // Check safety，同时也计算出最后的状态
-        // 是不是要对这个检查是否在地图内？
-        Eigen::Vector2d pos;
-        Eigen::Matrix<double, 6, 1> x0, xt;
-        bool is_occ = false;
-        x0 = cur_state;
-        if(show_search_tree_) mid_states_tmp[0] = x0;
-        for (int k = 1; k <= (int)round(tau/expand_time_); ++k)
-        {
-          stateTransit(x0, xt, um, expand_time_);
-          x0 = xt;
-          if(show_search_tree_) mid_states_tmp[k] = xt;
-          pos = xt.head(2);
-          if (edt_environment_->sdf_map_->getDistance2D(pos) < obs_dis_ )
-          {
-            is_occ = true;
-            break;
-          }
-        }
-        if (is_occ)
-        {
-          if (init_search)
-            std::cout << "safe" << std::endl;
-          continue;
-        }
-        pro_state = xt;
-
-        pro_t = cur_node->time + tau;
-        // TODO: REVERSE。这个必须要考虑其他的情况
-        tmp_steering_grade = um(1) / (steering_radian_) * steering_angle_discrete_num_; 
-        // Check if in close set
-        Eigen::Vector3i pro_id = stateToIndex(pro_state.head(3));
-        int pro_t_id = timeToIndex(pro_t);
-        PathNodePtr pro_node = dynamic ? expanded_nodes_.find(pro_id, pro_t_id) : expanded_nodes_.find(pro_id);
-        //如果这个lattice状态已经被expaned过了，且在CLOSE_SET里面
-        if (pro_node != NULL && pro_node->node_state == IN_CLOSE_SET)
-        {
-          if (init_search)
-            std::cout << "close" << std::endl;
-          continue;
-        }
-
-        // Check not in the same voxel
-        Eigen::Vector3i diff = pro_id - cur_node->index;
-        int diff_time = pro_t_id - cur_node->time_idx;
-        if (diff.norm() == 0 && ((!dynamic) || diff_time == 0))
-        {
-          if (init_search)
-            std::cout << "same" << std::endl;
-          continue;
-        }
-
-
-        //前面的check都通过了，说明这个neighbor node是合格的
-        double time_to_goal, tmp_g_score, tmp_f_score;
-        tmp_g_score = estimateG(cur_state, cur_node->steering_grade, pro_state, tmp_steering_grade, tau);
-        tmp_g_score += cur_node->g_score;
-        tmp_f_score = tmp_g_score + lambda_heu_ * estimateHeuristic(pro_state, end_state, time_to_goal);
-
-        // Compare nodes expanded from the same parent，当前的节点作为父节点的情况
-        // 在扩展（expand）的时候，有一系列的um（加速度输入）和dt，每个都要计算一条lattice
-        // 然后把每个lattice都要加入到tmp_expand_nodes里面。
-        // 但是如果在同一个curr_node扩展的时候，如果某个lattice是在其他lattice已经扩展过的，那就比较一下
-        bool prune = false;
-        for (int j = 0; j < tmp_expand_nodes.size(); ++j)
-        {
-          PathNodePtr expand_node = tmp_expand_nodes[j];
-          if ((pro_id - expand_node->index).norm() == 0 && ((!dynamic) || pro_t_id == expand_node->time_idx))
-          {
-            prune = true;
-            if (tmp_f_score < expand_node->f_score)
-            {
-              expand_node->f_score = tmp_f_score;
-              expand_node->g_score = tmp_g_score;
-              expand_node->state = pro_state;
-              expand_node->input = Vec2ToVec3(um);
-              expand_node->duration = tau;
-              expand_node->direction = PathNode::FORWARD;
-              expand_node->steering_grade = tmp_steering_grade;              
-              // expand_node->parent = cur_node; //父节点都是同样的，不用改
-              if (dynamic)
-                expand_node->time = cur_node->time + tau;
-            }
-            break;
-          }
-        }
-
-        // This node end up in a voxel different from others
-        if (!prune)
-        {
-          //如果该次扩展的节点不在之前expanded_nodes_里面，是新访问的，则新建
-          if (pro_node == NULL)
-          {
-            pro_node = path_node_pool_[use_node_num_];
-            pro_node->index = pro_id;
-            pro_node->state = pro_state;
-            pro_node->f_score = tmp_f_score;
-            pro_node->g_score = tmp_g_score;
-            pro_node->input = Vec2ToVec3(um);
-            pro_node->duration = tau;
-            pro_node->parent = cur_node;
-            pro_node->node_state = IN_OPEN_SET;
-            pro_node->direction = PathNode::FORWARD;
-            pro_node->steering_grade = tmp_steering_grade;
-            if(show_search_tree_) 
-            {
-              pro_node->mid_states_ = mid_states_tmp;
-              pro_node->mid_states_num_ = round(tau/expand_time_) + 1;              
-            }
-            if (dynamic)
-            {
-              pro_node->time = cur_node->time + tau;
-              pro_node->time_idx = timeToIndex(pro_node->time);
-            }
-            open_set_.push(pro_node);
-
-            if (dynamic)
-              expanded_nodes_.insert(pro_id, pro_node->time, pro_node);
-            else
-              expanded_nodes_.insert(pro_id, pro_node);
-
-            tmp_expand_nodes.push_back(pro_node);
-
-            use_node_num_ += 1;
-            if (use_node_num_ == allocate_num_)
-            {
-              cout << "run out of memory. use node num: " << use_node_num_ << endl;
-              return NO_PATH;
-            }
-          }
-          // 如果这个节点是在OPEN SET里面，且状态更好，则更新
-          // 注意，这里不是用现在的节点替换掉之前在open set里面的节点，而是直接修改之前节点的状态和参数
-          else if (pro_node->node_state == IN_OPEN_SET)
-          {
-            if (tmp_g_score < pro_node->g_score)
-            {
-              // pro_node->index = pro_id; // 这个为什么不用修改？
-              pro_node->state = pro_state;
-              pro_node->f_score = tmp_f_score;
-              pro_node->g_score = tmp_g_score;
-              pro_node->input = Vec2ToVec3(um);
-              pro_node->duration = tau;
-              pro_node->parent = cur_node;
-              pro_node->direction = PathNode::FORWARD;
-              pro_node->steering_grade = tmp_steering_grade;
-              if(show_search_tree_) 
-              {
-                pro_node->mid_states_ = mid_states_tmp;
-                pro_node->mid_states_num_ = round(tau/expand_time_) + 1;              
-              }
-              if (dynamic)
-                pro_node->time = cur_node->time + tau;
-            }
-          }
-          else
-          {
-            cout << "error type in searching: " << pro_node->node_state << endl;
-          }
-        }
-      }
-    // init_search = false;
   }
-
-  cout << "open set empty, no path!" << endl;
-  cout << "use node num: " << use_node_num_ << endl;
-  cout << "iter num: " << iter_num_ << endl;
-  return NO_PATH;
+  // Relax steering and use the minimum time of a speed-limited 1-D motion.
+  const double v = std::abs(state(3)), vf = std::abs(goal(3));
+  const double peak2 = max_acc_ * distance + .5 * (v*v + vf*vf);
+  const double peak = std::min(max_vel_, std::sqrt(peak2));
+  const double cruise = std::max(0., peak2 - max_vel_*max_vel_) / (max_acc_ * max_vel_);
+  const double time = std::max(std::abs(goal(3) - state(3)) / max_acc_,
+                               (2.*peak - v - vf) / max_acc_ + cruise);
+  return w_time_ * time;
 }
 
-void KinodynamicAstar2D::setParam(ros::NodeHandle& nh)
-{
-  nh.param("search_2D/max_tau", max_tau_, -1.0);            //0.6，在算前向latteice的时候，的采样时间。
-  nh.param("search_2D/init_max_tau", init_max_tau_, -1.0);  //0.8，
-  nh.param("search_2D/max_vel", max_vel_, -1.0);
-  nh.param("search_2D/max_acc", max_acc_, -1.0);
-  nh.param("search_2D/w_time", w_time_, -1.0);              //在计算cost的时候，time的权重
-  nh.param("search_2D/horizon", horizon_, -1.0);            //搜索的边界范围
-  nh.param("search_2D/resolution_astar", resolution_, -1.0);//地图分辨率
-  nh.param("search_2D/time_resolution", time_resolution_, -1.0);//采样时间的分辨率
-  nh.param("search_2D/lambda_heu", lambda_heu_, -1.0);      //启发项权重
-  nh.param("search_2D/allocate_num", allocate_num_, -1);    //100000，提前给node pool分配的数量
-  nh.param("search_2D/check_num", check_num_, -1);          //碰撞检测的采样点个数
-  nh.param("search_2D/optimistic", optimistic_, true);      //不知道是干啥的
-  nh.param("search_2D/obs_dis", obs_dis_, -1.0);
-  tie_breaker_ = 1.0 + 1.0 / 10000;
-
-  double vel_margin;
-  nh.param("search_2D/vel_margin", vel_margin, 0.0);//这个是干啥的？
-  // max_vel_ += vel_margin;
-  max_vel_ *= 1.05;
-  // max_acc_ *= 1.7;
-
-  steering_angle_ = nh.param("search_2D/steering_angle", 30);
-  steering_angle_discrete_num_ = nh.param("search_2D/steering_angle_discrete_num", 2);
-  // TODO: 把速度离散加进去
-  vel_discrete_num_            = nh.param("search_2D/vel_discrete_num", 1);
-  wheel_base_ = nh.param("search_2D/wheel_base", 0.8);         //轴距，即前后轮的距离
-  steering_penalty_ = nh.param("search_2D/steering_penalty", 1.3);
-  steering_change_penalty_ = nh.param("search_2D/steering_change_penalty", 1.5);
-  reversing_penalty_ = nh.param("search_2D/reversing_penalty", 2.0);
-  vehicle_length_ = nh.param("search_2D/vehicle_length", 2.0);
-  vehicle_width_ = nh.param("search_2D/vehicle_width", 1.0);
-  vehicle_rear_dis_ = nh.param("search_2D/vehicle_rear_dis", 0.5);
-  yaw_resolution_ = nh.param("search_2D/yaw_resolution", 10.0) * M_PI / 180.0;
-  shot_distance_ = nh.param("search_2D/shot_distance", 5.0);
-  expand_time_ = nh.param("search_2D/expand_time", 0.1);
-  show_search_tree_ = nh.param("search_2D/show_search_tree", true);
-  reverse_enable_ = nh.param("search_2D/reverse_enable", false);
-  use_kino_replan_ = nh.param("search_2D/B_Spline_LocalPlanner", true);
-  if (!use_kino_replan_) horizon_ = 2.0;
-  useJPS_ = nh.param("search_2D/use_JPS", false);   // we do not use it now.
-  {
-    jps_path_finder_.reset(new JumpPointSearch());
-    jps_path_finder_->setParam(nh);
-    jps_path_finder_->setEnvironment(edt_environment_);
-    jps_path_finder_->init();   
-    // ROS_WARN("use JPS for H! %d", useJPS_);
-    useJPS_ = false;
-  }
+KinodynamicAstar2D::State KinodynamicAstar2D::propagate(const Segment& edge, double t) const {
+  State out = edge.start;
+  const double s = (out(3) + .5 * edge.acceleration * t) * t;
+  const double turn = s * std::tan(edge.steering) / wheel_base_;
+  // Exact constant-curvature bicycle integration under constant acceleration.
+  const double chord = std::abs(turn) < eps ? s : s * std::sin(.5*turn) / (.5*turn);
+  out.head<2>() += chord * heading(out(2) + .5*turn);
+  out(2) = std::remainder(out(2) + turn, 2.*M_PI);
+  out(3) += edge.acceleration * t;
+  if (std::abs(out(3)) < eps) out(3) = 0.;
+  return out;
 }
 
-// 注意，这里的节点，start的节点是没有输出、duration等信息的
-// 后续的节点，储存的state是parent扩展后的，input和duration是扩展parent时用的
-// start节点也是在path_nodes_里面的
-void KinodynamicAstar2D::retrievePath(PathNodePtr end_node)
-{
-  PathNodePtr cur_node = end_node;
-  path_nodes_.push_back(cur_node);
-  double expand_len = 0.0;
-  while (cur_node->parent != NULL)
-  {
-    expand_len += cur_node->input(0) * cur_node->duration;
-    cur_node = cur_node->parent;
-    path_nodes_.push_back(cur_node);
-  }
-  expand_len_ = expand_len;
-
-  reverse(path_nodes_.begin(), path_nodes_.end());
+bool KinodynamicAstar2D::clear(const State& state, double time) const {
+  const Eigen::Vector2d xy = state.head<2>();
+  if (!state.allFinite() || !edt_environment_->sdf_map_->isInMap2D(xy)) return false;
+  Eigen::Vector3d pos(xy.x(), xy.y(), ground_height_);
+  const double distance = edt_environment_->evaluateCoarseEDT(pos, dynamic_ ? time : -1., true);
+  return std::isfinite(distance) && distance > 0. && distance >= obs_dis_;
 }
 
-//这个按照深蓝学院课程第四章推导就有了
-double KinodynamicAstar2D::estimateHeuristic(Eigen::VectorXd x1, Eigen::VectorXd x2, double& optimal_time)
-{
-  double h, h_topo = 0.0;
-  h = (x1.head(2) - x2.head(2)).lpNorm<2>();
-  // TODO: REVERSE  
-  if (reverse_enable_) {
-      // h = rs_path_ptr_->Distance(current_node_ptr->state_.x(), current_node_ptr->state_.y(),
-      //                            current_node_ptr->state_.z(),
-      //                            terminal_node_ptr->state_.x(), terminal_node_ptr->state_.y(),
-      //                            terminal_node_ptr->state_.z());
-  }
-  else if (
-    h < 1.4 * shot_distance_ && 
-    !reverse_enable_)
-  {
-      // start
-      double q0[] = { x1(0), x1(1), x1(2) };
-      // goal
-      double q1[] = { x2(0), x2(1), x2(2) };
-      // initialize the path
-      // calculate the path
-      dubins_init(q0, q1, steering_radius_ * 1.0, &path_); //最小转弯半径为0.76m
+bool KinodynamicAstar2D::feasible(const Segment& edge, double time) const {
+  const double v0 = edge.start(3), v1 = v0 + edge.acceleration * edge.duration;
+  const double speed = std::max(std::abs(v0), std::abs(v1));
+  const double normal = speed * speed * std::tan(edge.steering) / wheel_base_;
+  // Both speed and normal acceleration attain their maxima at an endpoint.
+  // Changing direction requires a node at rest.
+  if (!positive(edge.duration) || std::abs(edge.steering) > steering_radian_ + eps ||
+      speed > max_vel_ + eps || v0 * v1 < -eps || (!reverse_enable_ && v1 < -eps) ||
+      std::hypot(edge.acceleration, normal) > max_acc_ + eps) return false;
 
-      float length = dubins_path_length(&path_);
-      h = length;
+  const double spacing = .5 * std::min(resolution_, edt_environment_->sdf_map_->getResolution());
+  const double count = std::max({double(check_num_), std::ceil(edge.duration / expand_time_),
+                                 std::ceil(speed * edge.duration / spacing)});
+  if (!positive(count) || count >= std::numeric_limits<int>::max()) return false;
+  for (int i = 1; i <= int(count); ++i) {
+    const double t = edge.duration * i / count;
+    if (!clear(propagate(edge, t), time + t)) return false;
   }
-  // TODO: 这里，是不是用梯形时间分布更好[肯定要考虑这个速度]
-  // 改了，改成匀减速运动的模型
-  // total_t_ = 2 * h / x1(3);
-  // acc_shot_ = (x1(3) - 0) / total_t_;
-  // optimal_time = h / (max_vel_);
-  optimal_time = 0.0;
-  // 这里加入JPS路径or Topo路径作为引导
-  // 这里的H项还需要进一步设计
-  if(topo_path_.size() >= 2)
-  {
-    std::vector<int> pointIdxNKNSearch(1);
-    std::vector<float> pointNKNSquaredDistance(1);
-    pcl::PointXY queryPoint;
-    queryPoint.x = x1(0);
-    queryPoint.y = x1(1);
-    JPSPathKdTree.nearestKSearch(queryPoint, 1, pointIdxNKNSearch, pointNKNSquaredDistance);
-    float nearDistance = std::sqrt(pointNKNSquaredDistance[0]);
-
-    float dis_to_goal = topo_path_distance_[pointIdxNKNSearch[0]];
-    float dis_to_goal_start = topo_path_distance_[0];
-    float dis_to_start = std::max(0.0f, dis_to_goal_start - dis_to_goal);
-
-    // float dis_to_start = (x1.head(2) - start_pt_.head(2)).norm();
-    float tt = ((dis_to_start - 0.45 * horizon_) / (0.45 * horizon_));
-    tt = (tt < 0.0f) ? 0.0f : (tt > 1.0f ? 1.0f : tt);
-    float ss = tt * tt * (3 - 2 * tt); // 0-1的平滑函数
-    float w_disp = 0.1 + (0.9 - 0.1) * ss; // 0.1-1的权重
-    {
-      h_topo = dis_to_goal + w_disp * nearDistance;
-    }
-    h = h_topo;
-  }
-  // h = std::max(h, h_topo);
-  // std::cout << "h: " << 1.0 * (tie_breaker_) * h << std::endl;
-  return 1.0 * (tie_breaker_) * h;
-}
-
-bool KinodynamicAstar2D::computeShotTraj(Eigen::VectorXd state1, Eigen::VectorXd state2, double time_to_goal)
-{
-  double length = dubins_path_length(&path_);
-  double x = 0.0;
-  double move_step_size = resolution_;
-  while (x <  length){
-    double q[3];
-    dubins_path_sample(&path_, x, q);
-    if (q[0] < origin_(0) || q[0] >= map_size_3d_(0) || q[1] < origin_(1) || q[1] >= map_size_3d_(1))
-    {
-      return false;
-    }
-    Eigen::Vector2d coord(q[0], q[1]);
-    if (edt_environment_->sdf_map_->getDistance2D(coord) < obs_dis_)
-    {
-      return false;
-    }
-    x += move_step_size;
-  }
-  shot_len_ = length; 
-  is_shot_succ_ = true;
   return true;
 }
 
-//初始化地图
-void KinodynamicAstar2D::init()
-{
-  /* ---------- map params ---------- */
-  this->inv_resolution_ = 1.0 / resolution_;
-  this->inv_yaw_resolution_ = 1.0 / yaw_resolution_;
-  inv_time_resolution_ = 1.0 / time_resolution_;
-  steering_radian_ = steering_angle_ * M_PI / 180.0;
-  steering_radius_ = wheel_base_ / tan(steering_radian_);
-  edt_environment_->sdf_map_->getRegion(origin_, map_size_3d_);
-  map_size_3d_ += origin_;
-  cout << "origin_: " << origin_.transpose() << endl;
-  cout << "map size: " << map_size_3d_.transpose() << endl;
+// A Dubins curve supplies only the geometry of a possible connection. Build a
+// feasible speed profile before accepting it, without retiming the search prefix.
+bool KinodynamicAstar2D::connect(const PathNode& node, const State& goal, int direction,
+                                  std::vector<Segment>& shot) const {
+  const auto& start = node.state;
+  if (direction * start(3) < 0. || direction * goal(3) < 0.) return false;
+  const double offset = direction < 0 ? M_PI : 0.;
+  double a[] = {start.x(), start.y(), start(2) + offset};
+  double b[] = {goal.x(), goal.y(), goal(2) + offset};
+  DubinsPath::DubinsPath curve;
+  if (DubinsPath::dubins_init(a, b, steering_radius_, &curve) != EDUBOK) return false;
 
-  /* ---------- pre-allocated node ---------- */
-  path_node_pool_.resize(allocate_num_);//先将所有的节点都创建好。用空间换取时间。后面所有的节点都是从path_node_pool_里面找
-  mid_states_size_ = round(max(init_max_tau_, max_tau_)/expand_time_) + 1;  
-  for (int i = 0; i < allocate_num_; ++i)
-  {
-    path_node_pool_[i] = new PathNode;
-    if(show_search_tree_) 
-    {
-      path_node_pool_[i]->mid_states_.resize(mid_states_size_);
+  struct Arc { double length, curvature; };
+  std::vector<Arc> arcs;
+  double distance = 0.;
+  for (double param : curve.param) {
+    const double length = curve.rho * param;
+    if (length <= eps) continue;
+    double q[3], k;
+    if (DubinsPath::dubins_path_sample(&curve, distance + .5*length, q, &k) != EDUBOK)
+      return false;
+    if (k == 0. && distance == 0. && std::abs(length - DubinsPath::dubins_path_length(&curve)) < eps) {
+      // On a straight connection the switching distances are known exactly.
+      // Splitting at them avoids braking early due to spatial discretization.
+      const double v2 = start(3)*start(3), vf2 = goal(3)*goal(3);
+      if (std::abs(v2 - vf2) > 2.*max_acc_*length + eps) return false;
+      const double peak2 = std::min(max_vel_*max_vel_, max_acc_*length + .5*(v2 + vf2));
+      const double up = (peak2-v2)/(2.*max_acc_), down = (peak2-vf2)/(2.*max_acc_);
+      for (double ds : {up, length - up - down, down})
+        if (ds > eps) arcs.push_back({ds, 0.});
+      break;
     }
-    
+    // Include the midpoint even on a very short rest-to-rest connection.
+    const double half = std::ceil(.5 * length / resolution_);
+    if (!positive(half) || half >= std::numeric_limits<int>::max()/2) return false;
+    const int n = 2 * int(half);
+    arcs.insert(arcs.end(), n, {length/n, k});
+    distance += length;
   }
+  if (arcs.empty()) return false;
 
-  use_node_num_ = 0;
-  iter_num_ = 0;
-
-  for(int i = -steering_angle_discrete_num_; i <= steering_angle_discrete_num_; ++i)
-  {
-    steering_angle_rads_.push_back(steering_radian_ / steering_angle_discrete_num_ * i);
+  // u = speed². On an arc of length ds the larger endpoint w must satisfy
+  // ((w-u)/(2 ds))² + (curvature * w)² <= max_acc². Solve this quadratic
+  // forward for acceleration, then backward for braking into the next arc.
+  const auto reachable = [&](double u, const Arc& arc) {
+    const double ds2 = 2. * arc.length, k = arc.curvature;
+    const double factor = 1. + ds2*ds2*k*k;
+    const double radicand = factor*max_acc_*max_acc_ - k*k*u*u;
+    return (u + ds2 * std::sqrt(std::max(0., radicand))) / factor;
+  };
+  std::vector<double> u(arcs.size()+1, max_vel_ * max_vel_);
+  u.front() = start(3)*start(3);
+  u.back() = goal(3)*goal(3);
+  for (size_t i = 0; i < arcs.size(); ++i) {
+    const double k = std::abs(arcs[i].curvature);
+    if (k > 0.) {
+      u[i] = std::min(u[i], max_acc_/k);
+      u[i+1] = std::min(u[i+1], max_acc_/k);
+    }
+    u[i+1] = std::min(u[i+1], reachable(u[i], arcs[i]));
   }
+  for (size_t i = arcs.size(); i > 0; --i)
+    u[i-1] = std::min(u[i-1], reachable(u[i], arcs[i-1]));
+  if (std::abs(std::sqrt(u.front()) - std::abs(start(3))) > eps ||
+      std::abs(std::sqrt(u.back()) - std::abs(goal(3))) > eps) return false;
+
+  State state = start;
+  double time = node.time;
+  shot.clear();
+  for (size_t i = 0; i < arcs.size(); ++i) {
+    const double speed_sum = std::sqrt(u[i]) + std::sqrt(u[i+1]);
+    if (!positive(speed_sum)) return false;
+    const double dt = 2. * arcs[i].length / speed_sum;
+    const double acceleration = (direction * std::sqrt(u[i+1]) - state(3)) / dt;
+    const double steering = std::atan(direction * wheel_base_ * arcs[i].curvature);
+    const Segment edge{state, acceleration, steering, dt};
+    if (!feasible(edge, time)) return false;
+    shot.push_back(edge);
+    state = propagate(edge, dt);
+    time += dt;
+  }
+  return (state - goal).head<2>().norm() < 1e-7 &&
+         std::abs(std::remainder(state(2) - goal(2), 2.*M_PI)) < 1e-7 &&
+         std::abs(state(3) - goal(3)) < eps && clear(goal, time);
 }
 
-void KinodynamicAstar2D::setEnvironment(const EDTEnvironment::Ptr& env)
-{
-  this->edt_environment_ = env;
-}
+int KinodynamicAstar2D::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
+                               Eigen::Vector3d start_acc, double start_yaw,
+                               Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, double end_yaw,
+                               bool init, bool dynamic, double time_start, bool /*gen_search*/) {
+  reset();
+  if (path_node_pool_.empty() || !start_pt.allFinite() || !end_pt.allFinite() ||
+      !start_vel.allFinite() || !end_vel.allFinite() || !start_acc.allFinite() ||
+      !std::isfinite(start_yaw) || !std::isfinite(end_yaw)) return NO_PATH;
+  dynamic_ = dynamic;
+  if (!dynamic || time_start == -1.) time_start = 0.;
+  if (!std::isfinite(time_start) || time_start < 0.) return NO_PATH;
+  ground_height_ = start_pt.z();
 
-//每次在规划的时候都需要先reset，所以这个地方一定要高效
-void KinodynamicAstar2D::reset()
-{
-  expanded_nodes_.clear();//使用这种形式更加高效
-  path_nodes_.clear();
-  // topo_path_.clear();  //不要直接clear，有时候这一次找不到引导路径，还可以用上次的
-  std::priority_queue<PathNodePtr, std::vector<PathNodePtr>, NodeComparator> empty_queue;
-  open_set_.swap(empty_queue);
+  // Project measured odometry onto the car's heading. A requested terminal
+  // velocity, unlike measured odometry, must already satisfy no side slip.
+  const auto forward = heading(start_yaw);
+  const double v0 = forward.dot(start_vel.head<2>());
+  const double vf = heading(end_yaw).dot(end_vel.head<2>());
+  if (start_vel.head<2>().norm() > max_vel_ + eps || std::abs(vf) > max_vel_ + eps ||
+      (end_vel.head<2>() - vf * heading(end_yaw)).norm() > 1e-6 ||
+      (!reverse_enable_ && (v0 < -eps || vf < -eps))) return NO_PATH;
+  State start, goal;
+  start << start_pt.x(), start_pt.y(), std::remainder(start_yaw, 2.*M_PI), v0, 0., 0.;
+  goal << end_pt.x(), end_pt.y(), std::remainder(end_yaw, 2.*M_PI), vf, 0., 0.;
+  if (!clear(start, time_start) || (!dynamic && !clear(goal, time_start))) return NO_PATH;
+  // Reject an impossible straight final approach before an initial coasting
+  // edge can overshoot the stop and generate a spurious full-circle shot.
+  const Eigen::Vector2d displacement = (goal-start).head<2>();
+  const double range = displacement.norm();
+  if (!reverse_enable_ && range <= shot_distance_ &&
+      (displacement - range * forward).norm() < eps &&
+      std::abs(std::remainder(end_yaw-start_yaw, 2.*M_PI)) < eps &&
+      std::abs(v0*v0 - vf*vf) > 2.*max_acc_*range + eps) return NO_PATH;
+  prepareGuide();
 
-  for (int i = 0; i < use_node_num_; ++i)
-  {
-    PathNodePtr node = path_node_pool_[i];
-    node->parent = NULL;
-    node->node_state = NOT_EXPAND;
-  }
+  // A different speed at the same pose changes the reachable set. Previous
+  // steering is needed only if changing it affects the transition cost.
+  using Key = Eigen::Matrix<int, 6, 1>;
+  std::unordered_map<Key, PathNodePtr, matrix_hash<Key>> discovered;
+  std::priority_queue<Entry> open;
+  auto keyFor = [&](const State& x, int steering, double time) {
+    Key key;
+    const int velocity = x(3) == 0. ? 0 :
+        (x(3) < 0. ? -1 : 1) * std::max(1, int(std::round(std::abs(x(3)) / vel_resolution_)));
+    double yaw = x(2) + M_PI;
+    if (yaw >= 2.*M_PI) yaw -= 2.*M_PI;
+    key << std::floor((x.x() - origin_.x()) / resolution_ + eps),
+           std::floor((x.y() - origin_.y()) / resolution_ + eps),
+           std::floor(yaw / yaw_resolution_), velocity,
+           steering_change_penalty_ == 1. ? 0 : steering,
+           dynamic ? int(std::floor((time - time_start) / time_resolution_ + eps)) : 0;
+    return key;
+  };
 
-  use_node_num_ = 0;
-  iter_num_ = 0;
-  is_shot_succ_ = false;
-  has_path_ = false;
-}
-
-// 返回轨迹上的时间离散点。包括OneShot轨迹上的点
-// 感觉这里就很呆，为什么不用原代码里面地扩展方式？得到地还是多项式，挺方便。或者先拟合为五次多项式也挺好啊
-std::vector<Eigen::Vector3d> KinodynamicAstar2D::getKinoTraj(double& delta_t)
-{
-  vector<Vector3d> state_list;
-  if (!(delta_t > 0 && std::isfinite(delta_t) && max_vel_ > 0 && max_acc_ > 0) ||
-      !start_vel_.allFinite()) return {};
-
-  // Arc length is nonnegative even when the primitive has a signed velocity.
-  vector<double> lengths(path_nodes_.size(), 0.);
-  for (size_t i = 1; i < path_nodes_.size(); ++i) {
-    const auto* node = path_nodes_[i];
-    if (!node || !(node->duration >= 0)) return {};
-    lengths[i] = lengths[i-1] + node->duration * std::abs(node->input(0));
-  }
-  const double expanded = lengths.empty() ? 0. : lengths.back();
-  const double shot = is_shot_succ_ ? shot_len_ : 0.;
-  total_len_ = expanded + shot;
-  if (!(total_len_ > 0 && std::isfinite(total_len_) && shot >= 0)) return {};
-  const double start_v = min(start_vel_.norm(), max_vel_);
-  case_id_ = calVelOnShotTraj(start_v);
-  if (!case_id_ || !(total_t_ > 0 && std::isfinite(total_t_))) return {};
-  delta_t = total_t_ / max(1., floor(total_t_ / delta_t));
-
-  size_t segment = 1;
-  for (double t = 0.; ; ) {
-    const double distance = std::clamp(getDist(t, start_v), 0., total_len_);
-    double curvature = 0.;
-    if (distance < expanded || shot == 0.) {
-      // A single sample can cross several short (or zero-length) edges.
-      while (segment < lengths.size() &&
-             (distance > lengths[segment] || lengths[segment] == lengths[segment-1])) ++segment;
-      if (segment >= lengths.size() || !(expand_time_ > 0 && wheel_base_ > 0)) return {};
-      const auto* node = path_nodes_[segment];
-      const double elapsed = (distance - lengths[segment-1]) / std::abs(node->input(0));
-      if (node->mid_states_.empty() || node->mid_states_num_ <= 0) return {};
-      const size_t count = min(node->mid_states_.size(), size_t(node->mid_states_num_));
-      const size_t index = min(count-1, size_t(floor(elapsed / expand_time_)));
-      auto x0 = node->mid_states_[index];
-      Matrix<double, 6, 1> xt;
-      stateTransit(x0, xt, node->input.head(2), elapsed - index * expand_time_);
-      state_list.emplace_back(xt(0), xt(1), ground_height_);
-      curvature = tan(node->input(1)) / wheel_base_;
+  auto enqueue = [&](PathNodePtr parent, const State& state, double time, double cost,
+                     double acceleration, double steering, int grade, double duration) {
+    Key key = keyFor(state, grade, time);
+    // The mandatory initial control can end in the same cell as the start.
+    // Only its successor is free to choose a new control.
+    if (!parent && init) key(4) = steering_angle_discrete_num_ + 1;
+    const auto it = discovered.find(key);
+    PathNodePtr n;
+    if (it != discovered.end()) {
+      n = it->second;
+      if (n->node_state == IN_CLOSE_SET || cost >= n->g_score) return;
     } else {
-      // The Dubins sampler accepts [0,length), leaving q untouched on failure.
-      double q[3];
-      const double offset = min(distance - expanded, std::nextafter(shot, 0.));
-      if (dubins_path_sample(&path_, offset, q, &curvature) != EDUBOK) return {};
-      state_list.emplace_back(q[0], q[1], ground_height_);
+      if (use_node_num_ >= allocate_num_) return;
+      n = &path_node_pool_[use_node_num_++];
+      discovered.emplace(key, n);
     }
-    if (!state_list.back().allFinite()) return {};
-    if (t >= total_t_) break;
-    const double next = t + calScaleFactor(t, start_v, curvature) * delta_t;
-    if (!(next > t && std::isfinite(next))) return {};
-    t = next >= total_t_ - 1e-12 ? total_t_ : next;
-  }
-  return state_list;
-}
+    n->index = key.head<3>();
+    n->state = state;
+    n->parent = parent;
+    n->input << acceleration, steering, 0.;
+    n->duration = duration;
+    n->time = time;
+    n->time_idx = key(5);
+    n->steering_grade = grade;
+    n->direction = state(3) < 0. ? PathNode::BACKWARD : PathNode::FORWARD;
+    n->node_state = IN_OPEN_SET;
+    n->mid_states_num_ = 0;
+    n->g_score = cost;
+    n->f_score = cost + lambda_heu_ * estimateHeuristic(state, goal);
+    open.push({n->f_score, cost, n});
+  };
 
-void KinodynamicAstar2D::getDerivatives(vector<Eigen::Vector3d>& start_end_derivatives)
-{
-  double start_vel_norm = max(start_vel_.norm(), 0.01);
-  Eigen::Vector3d start_vel(start_vel_norm * cos(start_yaw_), start_vel_norm * sin(start_yaw_), 0);
-  start_end_derivatives.push_back(start_vel);
-  Eigen::Vector3d end_vel(0.01 * cos(end_yaw_), 0.01 * sin(end_yaw_), 0);
-  start_end_derivatives.push_back(end_vel);
-  if(start_vel_.norm() < 5 * 1e-2) start_end_derivatives.push_back(Eigen::Vector3d::Zero());
-  else start_end_derivatives.push_back(start_acc_);
-  start_end_derivatives.push_back(Eigen::Vector3d::Zero()); //加速度的方向
-}
-
-
-// 返回轨迹上固定数量的采样点
-void KinodynamicAstar2D::getSamples(double& ts, vector<Eigen::Vector3d>& point_set,
-                                  vector<Eigen::Vector3d>& start_end_derivatives)
-{
-  ROS_ERROR("禁用!!!!!!");
-  /* ---------- get traj of searching ---------- */
-  PathNodePtr node = path_nodes_.back();
-  Matrix<double, 6, 1> x0, xt;
-
-  while (node->parent != NULL)
-  {
-    Vector2d ut = Vec3ToVec2(node->input);
-    double duration = node->duration;
-    x0 = node->parent->state;
-
-    for (double t = duration; t >= -1e-5; t -= ts)
-    {
-      stateTransit(x0, xt, ut, ts);
-      x0 = xt;
-      point_set.push_back(Vector3d(xt(0), xt(1), ground_height_));
+  const auto edgeCost = [&](const Segment& edge, int previous_grade, int grade) {
+    double cost = edge.duration * (w_time_ + edge.acceleration*edge.acceleration);
+    if (grade != 0) cost *= steering_penalty_;
+    if (grade != previous_grade) cost *= steering_change_penalty_;
+    if (edge.start(3) + .5*edge.acceleration*edge.duration < 0.) cost *= reversing_penalty_;
+    return cost;
+  };
+  double best_cost = std::numeric_limits<double>::infinity();
+  enqueue(nullptr, start, time_start, 0., 0., 0., 0, 0.);
+  std::vector<Segment> shot;
+  while (!open.empty()) {
+    const auto entry = open.top();
+    open.pop();
+    PathNodePtr node = entry.node;
+    if (node->node_state == IN_CLOSE_SET || entry.g != node->g_score) continue;
+    if (entry.f >= best_cost) break;
+    node->node_state = IN_CLOSE_SET;
+    const State& x = node->state;
+    const double v = x(3);
+    const double distance = (goal - x).head<2>().norm();
+    const bool continued = init && !node->parent &&
+        (std::abs(v) > eps || std::abs(forward.dot(start_acc.head<2>())) > eps);
+    if (distance <= eps && std::abs(std::remainder(goal(2)-x(2), 2.*M_PI)) <= eps &&
+        std::abs(v-vf) <= eps) {
+      retrievePath(*node, {});
+      return REACH_END;
     }
-    node = node->parent;
-  }
-  reverse(point_set.begin(), point_set.end());
-  /* ---------- get traj of one shot ---------- */
-  if (is_shot_succ_)
-  {
-    double length = dubins_path_length(&path_);
-    double x = 0.0;
-    double move_step_size = one_shot_vel_ * ts;
-    while (x <  length){
-        double q[3];
-        dubins_path_sample(&path_, x, q);
-        Eigen::Vector3d coord(q[0], q[1], ground_height_);
-        point_set.push_back(coord);
-        x += move_step_size;
-    }
-  }
-  Eigen::Vector3d start_vel(node->state(3) * cos(node->state(2)), node->state(3) * sin(node->state(2)), 0);
-  start_end_derivatives.push_back(start_vel);
-  start_end_derivatives.push_back(Eigen::Vector3d::Zero());
-  start_end_derivatives.push_back(Eigen::Vector3d::Zero());
-  start_end_derivatives.push_back(Eigen::Vector3d::Zero());
-}
-
-std::vector<PathNodePtr> KinodynamicAstar2D::getVisitedNodes()
-{
-  vector<PathNodePtr> visited;
-  visited.assign(path_node_pool_.begin(), path_node_pool_.begin() + use_node_num_ - 1);
-  return visited;
-}
-
-// search tree已经查过了，根据状态转移方程，第一次扩展就是会沿着原来的方向
-vector<Vector4d> KinodynamicAstar2D::getSearchTree()
-{
-  vector<Vector4d> tree;
-  Vector4d point_pair;
-  for(int i = 1; i < use_node_num_; ++i)
-  {
-    // std::cout << "---------mid_states_num_:   " << path_node_pool_[i]->mid_states_num_ << "  ---------" << std::endl;
-    // if(path_node_pool_[i]->mid_states_num_ > 6) continue;
-    for (int l = 0; l < path_node_pool_[i]->mid_states_num_ - 1; ++l) {
-        point_pair.head(2) = path_node_pool_[i]->mid_states_[l].head(2);
-        point_pair.tail(2) = path_node_pool_[i]->mid_states_[l + 1].head(2);
-        // std::cout << "---------   " << l << "  ---------" << std::endl;
-        tree.emplace_back(point_pair);
-    }
-
-    // point_pair.head(2) = node->mid_states_[0].head(2);
-    // point_pair.tail(2) = node->parent_node_->state_.head(2);
-    tree.emplace_back(point_pair);
-  }
-  return tree;
-}
-
-Eigen::Vector3i KinodynamicAstar2D::stateToIndex(Eigen::Vector3d state)
-{
-  Vector3i idx;
-  idx[0] = ((state[0] - origin_(0)) * inv_resolution_);
-  idx[1] = ((state[1] - origin_(1)) * inv_resolution_);
-  idx[2] = ((state[2] - (-M_PI)) * inv_yaw_resolution_);
-  return idx;
-}
-
-Eigen::Vector2i KinodynamicAstar2D::stateToIndex2D(Eigen::Vector2d state)
-{
-  Vector2i idx;
-  idx[0] = ((state[0] - origin_(0)) * inv_resolution_);
-  idx[1] = ((state[1] - origin_(1)) * inv_resolution_);
-  return idx;
-}
-
-Eigen::Vector2d KinodynamicAstar2D::indexToState2D(Eigen::Vector2i index)
-{
-  Vector2d state;
-  state[0] = index[0] * resolution_ + origin_(0);
-  state[1] = index[1] * resolution_ + origin_(1);
-  return state;
-}
-
-int KinodynamicAstar2D::timeToIndex(double time)
-{
-  int idx = floor((time - time_origin_) * inv_time_resolution_);
-  return idx;
-}
-
-// state4维，前2维是位置，第3维是朝向，第4维是速度，um是速度标量(有正负)和转向角，tau是时间
-void KinodynamicAstar2D::stateTransit(Eigen::Matrix<double, 6, 1>& state0, Eigen::Matrix<double, 6, 1>& state1,
-                                      Eigen::Vector2d um, double tau)
-{
-  Eigen::Vector3d dot_s(um(0) * cos(state0(2)), um(0) * sin(state0(2)), um(0) * tan(um(1)) / wheel_base_);
-
-  state1.head(3) = state0.head(3) + dot_s * tau;
-  state1(2) = Mod2Pi(state1(2));
-  state1(3) = um(0);
-}
-
-double KinodynamicAstar2D::estimateG(const Eigen::Matrix<double, 6, 1>& state0, const int & steering0,
-                                     const Eigen::Matrix<double, 6, 1>& state1, const int & steering1,
-                                     double ts) const {
-    double g;
-    // if (neighbor_node_ptr->direction == PathNode::FORWARD) 
-    {
-        if (steering1 != steering0) {
-            if (steering1 == 0) {
-                g = state0(3) * ts * steering_change_penalty_;
-            } else {
-                g = state0(3) * ts * steering_change_penalty_ * steering_penalty_;
-            }
-        } else {
-            if (steering1 == 0) {
-                g = state0(3) * ts;
-            } else {
-                g = state0(3) * ts * steering_penalty_;
-            }
+    if (!continued && distance <= shot_distance_) {
+      const bool behind = (goal - x).head<2>().dot(heading(x(2))) < 0.;
+      const int first = reverse_enable_ && behind ? -1 : 1;
+      // A feasible connector can still be an expensive loop. Treat the
+      // complete connection like a goal in OPEN, including its control cost.
+      for (int direction : {first, -first}) {
+        if (direction < 0 && !reverse_enable_) continue;
+        if (!connect(*node, goal, direction, shot)) continue;
+        double cost = node->g_score;
+        int previous = node->steering_grade;
+        for (const auto& edge : shot) {
+          const int grade = std::lround(edge.steering * steering_angle_discrete_num_ / steering_radian_);
+          cost += edgeCost(edge, previous, grade);
+          previous = grade;
         }
-    } 
-    // TODO: REVERSE
-    // else {
-    //     if (neighbor_node_ptr->steering_grade != current_node_ptr->steering_grade) {
-    //         if (neighbor_node_ptr->steering_grade == 0) {
-    //             g = current_node_ptr->state(3) * ts * steering_change_penalty_ * reversing_penalty_;
-    //         } else {
-    //             g = current_node_ptr->state(3) * ts * steering_change_penalty_ * steering_penalty_ * reversing_penalty_;
-    //         }
-    //     } else {
-    //         if (neighbor_node_ptr->steering_grade == 0) {
-    //             g = current_node_ptr->state(3) * ts * reversing_penalty_;
-    //         } else {
-    //             g = current_node_ptr->state(3) * ts * steering_penalty_ * reversing_penalty_;
-    //         }
-    //     }
-    // }
+        if (cost < best_cost) {
+          best_cost = cost;
+          retrievePath(*node, shot);
+        }
+      }
+      if (entry.f >= best_cost) break;
+    }
+    if ((x - start).head<2>().norm() >= horizon_) {
+      if (!trajectory_.empty()) break;
+      if (range <= horizon_ && (topo_path_distance_.empty() ||
+                                topo_path_distance_.front() <= horizon_)) continue;
+      retrievePath(*node, {});
+      return REACH_HORIZON;
+    }
 
-    return g;
+    if (use_node_num_ >= allocate_num_) break;
+    const auto expand = [&](double acceleration, double steering, int grade, double dt) {
+      const Segment edge{x, acceleration, steering, dt};
+      const State next = propagate(edge, dt);
+      if (!feasible(edge, node->time)) return;
+      const double cost = edgeCost(edge, node->steering_grade, grade);
+      enqueue(node, next, node->time + dt, node->g_score + cost, acceleration, steering, grade, dt);
+    };
+
+    if (continued) {
+      const double longitudinal = forward.dot(start_acc.head<2>());
+      const double lateral = forward.x()*start_acc.y() - forward.y()*start_acc.x();
+      const double steering = std::abs(v) > eps ? std::atan(wheel_base_*lateral/(v*v)) : 0.;
+      const int grade = std::lround(steering * steering_angle_discrete_num_ / steering_radian_);
+      expand(longitudinal, steering, grade, .5*init_max_tau_);
+      continue;
+    }
+
+    // Saturate the sampled acceleration at zero or the speed limit by
+    // adjusting the control for the whole edge, never by clipping its result.
+    for (double dt : {max_tau_, .5*max_tau_}) {
+      const double lower = (v > 0. || !reverse_enable_) ? 0. : -max_vel_;
+      const double upper = v < 0. ? 0. : max_vel_;
+      double last = std::numeric_limits<double>::infinity();
+      for (int i = -acc_discrete_num_; i <= acc_discrete_num_; ++i) {
+        const double requested = max_acc_ * i / acc_discrete_num_;
+        const double acceleration = std::clamp(requested, (lower-v)/dt, (upper-v)/dt);
+        if (acceleration == last || (v == 0. && acceleration == 0.)) continue;
+        last = acceleration;
+        expand(acceleration, 0., 0, dt);
+        for (int j = 1; j <= steering_angle_discrete_num_; ++j) {
+          const double angle = j * steering_radian_ / steering_angle_discrete_num_;
+          expand(acceleration, angle, j, dt);
+          expand(acceleration, -angle, -j, dt);
+        }
+      }
+    }
+    if (dynamic && v == 0.) expand(0., 0., 0, time_resolution_);
+  }
+  return trajectory_.empty() ? NO_PATH : REACH_END;
 }
 
-//
-int KinodynamicAstar2D::calVelOnShotTraj(const double& v0)
-{
-  int case_id = 0;
-  // 这里讨论三种情况
-  double minDis1 = 0.5 * v0 * v0 / max_acc_;                      //以当前速度直接减速到0需要的距离
-  // double minDis2 = 0.5 * max_vel_ * max_vel_ / max_acc_;            //以最大速度直接减速到0需要的距离
-  double minDis2 = 0.5 * max_vel_ * max_vel_ / max_acc_ + 
-                   0.5 * (max_vel_ * max_vel_ - v0 * v0) / max_acc_;
-  // 如果 total_len_ < minDis1，则直接减速，重新计算所需加速度
-  if(total_len_ <= minDis1)
-  {
-    total_t_ = 2 * total_len_ / v0;
-    return 1;
-  }
-  // 如果 minDis1 < total_len_ < minDis2，则可以先加速再直接减速
-  else if(minDis1 < total_len_ && total_len_ <= minDis2)
-  {
-    v_p_ = sqrt(max_acc_ * total_len_ + 0.5 * v0 * v0);
-    t1_ = (v_p_ - v0)/max_acc_;
-    t2_ = v_p_/max_acc_;
-    total_t_ = t1_ + t2_;
-    return 2;
-  }
-  // 如果 total_len_ > minDis2，则可以直接加速到vel_max，然后匀速一段，然后减速 
-  else if(total_len_ > minDis2)
-  {
-    t1_ = (max_vel_ - v0)/max_acc_;
-    t3_ = (max_vel_ - 0)/max_acc_;
-    t2_ = (2 * max_acc_ * total_len_ + v0 * v0 - 2 * max_vel_ * max_vel_)/(2 * max_acc_ * max_vel_);
-    total_t_ = t1_ + t2_ + t3_;
-    return 3;
-  }
-  return 0;
+void KinodynamicAstar2D::retrievePath(const PathNode& node, const std::vector<Segment>& shot) {
+  trajectory_.clear();
+  for (const auto* n = &node; n->parent; n = n->parent)
+    trajectory_.push_back({n->parent->state, n->input(0), n->input(1), n->duration});
+  std::reverse(trajectory_.begin(), trajectory_.end());
+  trajectory_.insert(trajectory_.end(), shot.begin(), shot.end());
+  if (trajectory_.empty()) trajectory_.push_back({node.state, 0., 0., 0.});
 }
 
-double KinodynamicAstar2D::getDist(const double& t, const double & v0)
-{
-  double s_tmp = 0.0;
-  switch(case_id_)
-  {
-    case 1:
-    {
-      s_tmp = v0 * t - 0.25 * (v0 * v0 * t * t) / total_len_;
-      break;
-    }
-    case 2:
-    {
-      if(0 <= t && t <= t1_) s_tmp = v0 * t + 0.5 * max_acc_ * t * t;
-      else if (t1_ < t)
-      {
-        double s1 = v0 * t1_ + 0.5 * max_acc_ * t1_ * t1_;
-        double dt = t - t1_;
-        s_tmp = s1 + v_p_ * dt - 0.5 * max_acc_ * dt * dt;
-      }
-      break;
-    }
-    case 3:
-    {
-      if(0 <= t && t <= t1_) s_tmp = v0 * t + 0.5 * max_acc_ * t * t;
-      else if(t1_ < t && t <= (t1_ + t2_))
-      {
-        double s1 = v0 * t1_ + 0.5 * max_acc_ * t1_ * t1_;
-        s_tmp = s1 + max_vel_ * (t - t1_);
-      }
-      else if((t1_ + t2_) < t)
-      {
-        double s1 = v0 * t1_ + 0.5 * max_acc_ * t1_ * t1_;
-        double s2 = max_vel_ * (t2_);
-        double dt = t - t1_ - t2_;
-        s_tmp = s1 + s2 + max_vel_ * dt - 0.5 * max_acc_ * dt * dt;
-      }
-      break;
-    }
-    default:
-    {
-      ROS_ERROR("Invalid case_id!!!!!");
-      break;
-    }
+std::vector<Eigen::Vector3d> KinodynamicAstar2D::getKinoTraj(double& delta_t) {
+  if (trajectory_.empty() || !positive(delta_t)) return {};
+  double total = 0.;
+  for (const auto& edge : trajectory_) total += edge.duration;
+  if (total == 0.) {
+    const auto& x = trajectory_.front().start;
+    return {{x.x(), x.y(), ground_height_}};
   }
-  return s_tmp;
+  const double intervals = std::max(1., std::ceil(total / delta_t - eps));
+  if (!positive(total) || intervals >= std::numeric_limits<int>::max()) return {};
+  delta_t = total / intervals;
+  std::vector<Eigen::Vector3d> samples;
+  size_t j = 0;
+  double begin = 0.;
+  for (int i = 0; i <= int(intervals); ++i) {
+    const double t = i * delta_t;
+    while (j + 1 < trajectory_.size() && t > begin + trajectory_[j].duration)
+      begin += trajectory_[j++].duration;
+    const Segment& edge = trajectory_[j];
+    const State x = propagate(edge, std::clamp(t - begin, 0., edge.duration));
+    samples.emplace_back(x.x(), x.y(), ground_height_);
+  }
+  return samples;
 }
 
-double KinodynamicAstar2D::calScaleFactor(const double& t, const double & v0, const double& curv_tmp)
-{
-  // getKinoTraj rejects a non-advancing time step.
-  if (!(t >= 0.) || !std::isfinite(t) || !std::isfinite(curv_tmp)) return 0.;
-  double v_tmp = v0, acc_tang = max_acc_;
-  switch(case_id_)
-  {
-    case 1:
-    {
-      v_tmp = v0 - max_acc_ * t;
-      acc_tang = max_acc_;
-      break;
-    }
-    case 2:
-    {
-      if(t <= t1_) v_tmp = v0 + max_acc_ * t;
-      else
-      {
-        v_tmp = v_p_ - max_acc_ * (t - t1_);
-      }
-      break;
-    }
-    case 3:
-    {
-      if(t <= t1_) v_tmp = v0 + max_acc_ * t;
-      else if(t <= (t1_ + t2_))
-      {
-        v_tmp = max_vel_;
-        acc_tang = 0.0;
-      }
-      else
-      {
-        v_tmp = max_vel_ - max_acc_ * (t - t1_ - t2_);
-      }
-      break;
-    }
-    default:
-    {
-      ROS_ERROR("Invalid case_id!!!!!");
-      return 0.;
-    }
+void KinodynamicAstar2D::getDerivatives(std::vector<Eigen::Vector3d>& derivatives) {
+  derivatives.clear();
+  if (trajectory_.empty()) return;
+  derivatives.resize(4, Eigen::Vector3d::Zero());
+  for (int i : {0, 1}) {
+    const Segment& edge = i ? trajectory_.back() : trajectory_.front();
+    const State x = i ? propagate(edge, edge.duration) : edge.start;
+    const auto tangent = heading(x(2));
+    const Eigen::Vector2d normal(-tangent.y(), tangent.x());
+    derivatives[i].head<2>() = x(3) * tangent;
+    derivatives[i+2].head<2>() = edge.acceleration * tangent +
+        x(3)*x(3) * std::tan(edge.steering) / wheel_base_ * normal;
   }
-  double acc_normal = v_tmp * v_tmp * curv_tmp ;
-  double sacle_factor = 1.0;
-  double acc_norm_2 = 0.25 * acc_normal * acc_normal + acc_tang * acc_tang; 
-  if((acc_norm_2) > 1 * max_acc_ * max_acc_)
-  {
-    // TODO：这个开起来，会导致速度下降，角速度约束优化的时候出现问题
-    sacle_factor = pow(max_acc_ * max_acc_ / (acc_norm_2), 1.0/10.0);
-    // std::cout << "sacle_factor: " << sacle_factor << std::endl;
-  }
-  return sacle_factor;
 }
 
+void KinodynamicAstar2D::getSamples(double& ts, std::vector<Eigen::Vector3d>& points,
+                                    std::vector<Eigen::Vector3d>& derivatives) {
+  points = getKinoTraj(ts);
+  derivatives.clear();
+  if (!points.empty()) getDerivatives(derivatives);
+}
+
+std::vector<PathNodePtr> KinodynamicAstar2D::getVisitedNodes() {
+  std::vector<PathNodePtr> nodes;
+  nodes.reserve(use_node_num_);
+  for (int i = 0; i < use_node_num_; ++i) nodes.push_back(&path_node_pool_[i]);
+  return nodes;
+}
+
+std::vector<Eigen::Vector4d> KinodynamicAstar2D::getSearchTree() {
+  std::vector<Eigen::Vector4d> lines;
+  if (!show_search_tree_) return lines;
+  for (int i = 1; i < use_node_num_; ++i) {
+    const auto& n = path_node_pool_[i];
+    const Segment edge{n.parent->state, n.input(0), n.input(1), n.duration};
+    const int steps = std::max(1, int(std::ceil(edge.duration / expand_time_)));
+    State prev = edge.start;
+    for (int j = 1; j <= steps; ++j) {
+      const State x = propagate(edge, edge.duration * j / steps);
+      lines.emplace_back(prev.x(), prev.y(), x.x(), x.y());
+      prev = x;
+    }
+  }
+  return lines;
+}
 
 }  // namespace fast_planner

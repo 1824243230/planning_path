@@ -30,12 +30,12 @@ class PathNode {
   };
   /* -------------------- */
   Eigen::Vector3i index;
-  Eigen::Matrix<double, 6, 1> state;//3D：三维的位置和三维速度；2D：二维的位置、yaw(-pi, pi)和速度标量（有正负）和前进or后退（使用5个数）
+  Eigen::Matrix<double, 6, 1> state;//3D：三维的位置和三维速度；2D：位置 x、y、航向角、有符号速度，末两项保留
   // std::vector<Eigen::Matrix<double, 6, 1>> intermediate_state; //这个是给2D用的
   DIRECTION direction;              // 前进or后退，需要这个吗？
   int steering_grade;              // 转向，范围是[-steering_discrete_num_, steering_discrete_num_]，0表示直线
   double g_score, f_score;
-  Eigen::Vector3d input;            //3D：三维加速度；2D：速度标量（有正负）和转向角度
+  Eigen::Vector3d input;            //3D：三维加速度；2D：纵向加速度、前轮转角（弧度）、0
   double duration;                  //上节点到该节点这一段的时间
   double time;                      // 和dyn有关
   int time_idx;                     // 很dyn有关

@@ -72,4 +72,21 @@ roslaunch plan_manage kino_replan.launch B_Spline_LocalPlanner:=true sim_pose:=t
 
 行驶中重新下发目标时，车辆先制动。标准规划模式在后方目标有直达路径时会尝试向前转弯并切回原路线。只有在已观测的空闲区能容纳转弯、并且轨迹通过动态避障和制动检查时才执行。车辆不倒车。为避免在终点附近反复绕圈，目标离车小于最小转弯半径的 3 倍（默认 1.5 米）时不启动这种掉头动作。
 
+### 在旧版 TGH 入口运行 KinodynamicAstar2D
+
+默认的 `./run_dynamic.sh` 仍用 `TimedSearch` 做局部规划。要在仿真中运行 [KinodynamicAstar2D](../path_searching/src/kinodynamic_astar_2D.cpp)，请先编译，再从仓库根目录启动旧版 B 样条分支。
+
+```bash
+source .catkin_ws/devel/setup.bash
+roslaunch plan_manage kino_replan.launch B_Spline_LocalPlanner:=true sim_pose:=true
+```
+
+搜索以拓扑路径为引导，用位置、航向和有符号速度 `(x, y, yaw, v)` 区分状态。每段保持纵向加速度和前轮转角恒定，沿直线或圆弧推进。普通扩展和 Dubins 直连都检查碰撞、速度上限 `max_vel` 和合加速度上限 `max_acc`（同时计入纵向和横向分量）。只有显式调用搜索接口并将 `dynamic` 设为 `true` 时，搜索才把时间加入状态索引并按到达时刻查询障碍物预测。
+
+设纵向加速度为 `a`、前轮转角为 `δ`、轴距为 `L`。在时长 `dt` 内，速度变为 `v + a·dt`，有符号行驶距离为 `s = v·dt + a·dt²/2`，航向变化为 `s·tan(δ)/L`。转弯时横向加速度为 `v²·tan(δ)/L`，搜索用段内最大车速检查合加速度。换向必须经过零速状态。
+
+每段代价为 `(w_time + a²)·dt`，再按配置乘上转弯、转角变化和倒车的惩罚系数。启发项通过剩余路程、当前速度、目标速度和加减速上限估算时间。拓扑引导和启发权重会影响搜索顺序，不保证全局最优。
+
+`search_2D/vel_resolution` 是速度分辨率（m/s）。`search_2D/acc_discrete_num` 指定正、负加速度各自的采样档数，取正整数，未设置时沿用 `search_2D/vel_discrete_num`。轨迹采样保留搜索中每段的原始时长，后续 B 样条优化仍可能调整时间。搜索不保证转角变化率或加加速度满足上限。
+
 本包基于 [Fast-Planner](https://github.com/HKUST-Aerial-Robotics/Fast-Planner) 开发。返回[项目首页](../../../README.md)。
