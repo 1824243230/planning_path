@@ -180,10 +180,11 @@ bool KinodynamicAstar2D::feasible(const Segment& edge, double time) const {
   const double v0 = edge.start(3), v1 = v0 + edge.acceleration * edge.duration;
   const double speed = std::max(std::abs(v0), std::abs(v1));
   const double normal = speed * speed * std::tan(edge.steering) / wheel_base_;
+  const bool reversal = (v0 > eps && v1 < -eps) || (v0 < -eps && v1 > eps);
   // Both speed and normal acceleration attain their maxima at an endpoint.
   // Changing direction requires a node at rest.
   if (!positive(edge.duration) || std::abs(edge.steering) > steering_radian_ + eps ||
-      speed > max_vel_ + eps || v0 * v1 < -eps || (!reverse_enable_ && v1 < -eps) ||
+      speed > max_vel_ + eps || reversal || (!reverse_enable_ && v1 < -eps) ||
       std::hypot(edge.acceleration, normal) > max_acc_ + eps) return false;
 
   const double spacing = .5 * std::min(resolution_, edt_environment_->sdf_map_->getResolution());
@@ -426,7 +427,9 @@ int KinodynamicAstar2D::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v
       return REACH_HORIZON;
     }
 
-    if (use_node_num_ >= allocate_num_) break;
+    // A full pool prevents expansion, but a queued state can still reach
+    // the horizon or connect to the goal without allocating another node.
+    if (use_node_num_ >= allocate_num_) continue;
     const auto expand = [&](double acceleration, double steering, int grade, double dt) {
       const Segment edge{x, acceleration, steering, dt};
       const State next = propagate(edge, dt);

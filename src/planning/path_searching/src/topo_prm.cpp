@@ -1701,85 +1701,51 @@ vector<Eigen::Vector3d> TopologyPRM::findDubinsShots(const Eigen::Vector3d& star
 }
 
 
-// 从path_container里面选择最短的路径，用新的评价标准 
-vector<Eigen::Vector3d> TopologyPRM::findGuidePath(const Eigen::Vector3d& start_state, vector<Eigen::Vector3d>& path_pts_sprase) {
-  if(path_container_front_.empty() && path_container_back_.empty()) return {};
-  
-  vector<vector<Eigen::Vector3d>> disected_paths;
-  for(int i = 0; i < path_container_front_.size(); ++i)
-    disected_paths.push_back(discretizePath(path_container_front_[i].path));
+namespace {
+bool prepareGuidePoints(vector<Eigen::Vector3d>& points) {
+  if (!std::all_of(points.begin(), points.end(),
+      [](const Eigen::Vector3d& p) { return p.allFinite(); })) return false;
+  // Repeated vertices carry no heading and may hide the last sample.
+  points.erase(std::unique(points.begin(), points.end()), points.end());
+  return points.size() >= 2 && (points[1] - points[0]).head<2>().squaredNorm() > 0.;
+}
+}
 
-  std::vector<double> path_lengths;
-  std::vector<double> path_angle_diffs, path_angle_penalties;
-  std::vector<double> path_sim_to_last;
-  int idx = -1;
-  for (int i = 0; i < path_container_front_.size(); ++i)
-  {
-    auto onePath = path_container_front_[i].path;
-    ++idx;
-    path_lengths.push_back(pathLength(onePath));      
-    double path_angle = std::atan2(onePath[1].y() - onePath[0].y(), onePath[1].x() - onePath[0].x());
-    double angle_diff = path_angle - start_state(2);
-    // 归一化到 [-pi, pi]
-    while (angle_diff > M_PI) angle_diff -= 2 * M_PI;
-    while (angle_diff < -M_PI) angle_diff += 2 * M_PI;
-    path_angle_diffs.emplace_back(std::abs(angle_diff));
-    path_angle_penalties.emplace_back(std::abs(1.0 - std::cos(path_angle_diffs.back())));
-    if (last_best_path_.empty()) 
-    {
-      path_sim_to_last.push_back(0.0); // 如果没有上一个最优路径，则相似度为0
-      continue;
-    }
-    // 计算与上一个最优路径的相似度
-    double sim = 0.0;
-    int check_num = std::min(std::min(disected_paths[idx].size(), last_best_path_.size()), (size_t)(10.0/resolution_));
-    for (int i = 0; i < check_num; ++i)
-    {
-      double dist = (disected_paths[idx][i] - last_best_path_[i]).norm();
-      sim += dist;
-    }
-    path_sim_to_last.push_back(sim / check_num);
-  }
+// 只对前组评分。没有可用候选时保留本目标的历史信息，本轮不发布。
+vector<Eigen::Vector3d> TopologyPRM::findGuidePath(
+    const Eigen::Vector3d& start_state, vector<Eigen::Vector3d>& sparse) {
+  sparse.clear();
+  if (!start_state.allFinite() || !(resolution_ > 0.)) return {};
 
-  int best_path_idx = 0;
-  double min_penalty = 1000000.0;
-  double w_angle = 0.1;    // 权重，控制角度惩罚和长度惩罚的比例
-  double w_sim_last = 0.5; // 权重，控制与上一个最优路径的相似度的影响
-  for (int i = 0; i < path_container_front_.size(); ++i)
-  {
-    double penalty = path_lengths[i] + 
-                      (path_angle_penalties[i]) * std::min(path_lengths[i], (10.0/resolution_)) * w_angle + 
-                      path_sim_to_last[i] * w_sim_last;
-    if (penalty < min_penalty)
-    {
-      min_penalty = penalty;
-      best_path_idx = i;
+  vector<Eigen::Vector3d> best;
+  double best_score = std::numeric_limits<double>::infinity();
+  const double window = 10. / resolution_;
+  for (const auto& candidate : path_container_front_) {
+    if (!candidate.safty) continue;
+    auto points = candidate.path;
+    if (!prepareGuidePoints(points)) continue;
+    const Eigen::Vector2d first = (points[1] - points[0]).head<2>();
+    const double length = pathLength(points);
+    const double angle = std::atan2(first.y(), first.x()) - start_state(2);
+    auto dense = discretizePath(points);
+    if (dense.empty()) continue;
+
+    const size_t count = std::min({dense.size(), last_best_path_.size(), size_t(window)});
+    double deviation = 0.;
+    for (size_t i = 0; i < count; ++i) deviation += (dense[i] - last_best_path_[i]).norm();
+    if (count) deviation /= count;
+    const double score = length + .1 * (1. - std::cos(angle)) * std::min(length, window)
+                                + .5 * deviation;
+    if (score < best_score) {
+      best_score = score;
+      sparse = std::move(points);
+      best = std::move(dense);
     }
   }
-  last_best_path_ = disected_paths[best_path_idx];
-  path_pts_sprase = path_container_front_[best_path_idx].path;
-  // 打印所有路径的得分
-  std::cout << "All path scores:" << std::endl;
-  for (int i = 0; i < path_container_front_.size(); ++i) {
-    double penalty = path_lengths[i] + 
-                    (path_angle_penalties[i]) * std::min(path_lengths[i], (10.0 / resolution_)) * w_angle + 
-                    path_sim_to_last[i] * w_sim_last;
-    // std::cout << "Path index: " << i 
-    //           << ", length: " << path_lengths[i] 
-    //           << ", angle diff: " << path_angle_diffs[i] 
-    //           << ", sim to last: " << path_sim_to_last[i] 
-    //           << ", penalty: " << penalty << std::endl;
-  }
-
-  // 打印最佳路径的信息
-  // std::cout << "Best path index: " << best_path_idx << ", length: " 
-  //           << path_lengths[best_path_idx] << ", angle diff: " 
-  //           << path_angle_diffs[best_path_idx] << ", sim to last: " 
-  //           << path_sim_to_last[best_path_idx] << ", penalty: " << min_penalty << std::endl;
-    // 发布最优路径
-  publishGuidePath(path_container_front_[best_path_idx].path);
-
-  return last_best_path_; // 需要返回的是稠密的路径点。
+  if (best.empty()) return {};
+  last_best_path_ = std::move(best);
+  publishGuidePath(sparse);
+  return last_best_path_;
 }
 
 void TopologyPRM::publishGuidePath(const std::vector<Eigen::Vector3d>& path_nodes)
@@ -2085,6 +2051,10 @@ void TopologyPRM::checkPathObstacle3(const int& path_id, const bool& inFront)
   // publishTestPath(onePath.path, 3); 
   onePath.path_break.first.resize(0);
   onePath.path_break.second.resize(0);
+  if (!prepareGuidePoints(onePath.path)) {
+    onePath.safty = false;
+    return;
+  }
   const double dis_to_obs = clearance_ - 0.5 * resolution_;
   const double dis_to_obs2 = clearance_ + 0.5 * resolution_;
 
@@ -2366,6 +2336,15 @@ void TopologyPRM::updateAllPaths()
     // publishTestPath(path_container_back_[i].path, 1);
     int debug = 0;
   }
+
+  // Updating the start can collapse a path to a point. Do not use a
+  // zero length as the cutoff for all the other candidates.
+  for (auto* group : {&path_container_front_, &path_container_back_}) {
+    group->erase(std::remove_if(group->begin(), group->end(), [](const TopoPath& path) {
+      return path.path.size() < 2 || !(path.length > 0.) || !std::isfinite(path.length);
+    }), group->end());
+  }
+  if (path_container_front_.empty()) path_container_front_.swap(path_container_back_);
 
   // 对两个组重新排序
   sort(path_container_front_.begin(), path_container_front_.end(),

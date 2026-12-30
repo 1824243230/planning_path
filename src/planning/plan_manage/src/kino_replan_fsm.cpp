@@ -25,12 +25,15 @@
 
 
 #include <plan_manage/kino_replan_fsm.h>
+#include <plan_manage/waypoint.h>
 
 namespace fast_planner {
 
 void KinoReplanFSM::init(ros::NodeHandle& nh) {
   current_wp_  = 0;
   exec_state_  = FSM_EXEC_STATE::INIT;
+  trigger_ = false;
+  last_plan_time_ = 0.;
   have_target_ = false;
   have_odom_   = false;
 
@@ -40,6 +43,10 @@ void KinoReplanFSM::init(ros::NodeHandle& nh) {
   nh.param("fsm/thresh_no_replan", no_replan_thresh_, -1.0);//
 
   nh.param("fsm/waypoint_num", waypoint_num_, -1);
+  if (waypoint_num_ > int(sizeof(waypoints_) / sizeof(waypoints_[0]))) {
+    ROS_ERROR("Too many preset waypoints for the planner.");
+    waypoint_num_ = 0;
+  }
   nh.param("fsm/B_Spline_LocalPlanner", use_kino_replan_, true);
   for (int i = 0; i < waypoint_num_; i++) {
     nh.param("fsm/waypoint" + to_string(i) + "_x", waypoints_[i][0], -1.0);
@@ -71,24 +78,25 @@ void KinoReplanFSM::init(ros::NodeHandle& nh) {
 }
 
 void KinoReplanFSM::waypointCallback(const nav_msgs::PathConstPtr& msg) {
-  if (msg->poses[0].pose.position.z < -0.1) return;
+  if (!tgh::hasValidWaypoint(*msg)) return;
 
-  cout << "Triggered!" << endl;
-  trigger_ = true;
-
-  // 将终点存起来
   if (target_type_ == TARGET_TYPE::MANUAL_TARGET) {
-    end_pt_ << msg->poses[0].pose.position.x, msg->poses[0].pose.position.y, 1.0;
-    end_yaw_ << tf::getYaw(msg->poses[0].pose.orientation), 0.0, 0.0;
-
-  } 
-  //相当于这里，即使设置了一系列waypoints，但是终点的切换还是手动完成的
-  else if (target_type_ == TARGET_TYPE::PRESET_TARGET) {
+    const auto& pose = msg->poses.front().pose;
+    const auto& q = pose.orientation;
+    const double norm2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+    if (!std::isfinite(norm2)) return;
+    end_pt_ << pose.position.x, pose.position.y, 1.0;
+    end_yaw_ << (norm2 > 1e-12 ? tf::getYaw(q) : 0.), 0., 0.;
+  } else if (target_type_ == TARGET_TYPE::PRESET_TARGET && waypoint_num_ > 0) {
     end_pt_(0)  = waypoints_[current_wp_][0];
     end_pt_(1)  = waypoints_[current_wp_][1];
     end_pt_(2)  = waypoints_[current_wp_][2];
+    end_yaw_.setZero();
     current_wp_ = (current_wp_ + 1) % waypoint_num_;
+  } else {
+    return;
   }
+  trigger_ = true;
   visualization_->drawGoal(end_pt_, 0.3, Eigen::Vector4d(1, 0, 0, 1.0));
   end_vel_.setZero();
   have_target_ = true;
@@ -138,6 +146,20 @@ void KinoReplanFSM::execFSMCallback(const ros::TimerEvent& e) {
     if (!have_odom_) cout << "no odom." << endl;
     if (!trigger_) cout << "wait for goal." << endl;
     fsm_num = 0;
+  }
+
+  // An already satisfied goal produces one state, with no spline to fit.
+  if (use_kino_replan_ && planner_manager_->only2D() && have_odom_ && have_target_ &&
+      (exec_state_ == GEN_NEW_TRAJ || exec_state_ == REPLAN_TRAJ) &&
+      (end_pt_ - odom_pos_).head<2>().norm() < 1e-6 && odom_vel_.head<2>().norm() < 1e-6) {
+    const auto forward = odom_orient_ * Eigen::Vector3d::UnitX();
+    const double yaw = std::atan2(forward.y(), forward.x());
+    if (std::abs(std::remainder(end_yaw_.x() - yaw, 2.*M_PI)) < 1e-6) {
+      if (exec_state_ == REPLAN_TRAJ) replan_pub_.publish(std_msgs::Empty());
+      have_target_ = false;
+      changeFSMExecState(WAIT_TARGET, "FSM");
+      return;
+    }
   }
 
   switch (exec_state_) {
@@ -200,13 +222,14 @@ void KinoReplanFSM::execFSMCallback(const ros::TimerEvent& e) {
       
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t_cur);
 
-      /* && (end_pt_ - pos).norm() < 0.5 */
+      const double remaining = planner_manager_->only2D() ?
+          (end_pt_ - pos).head<2>().norm() : (end_pt_ - pos).norm();
       if (t_cur > info->duration_ - 1e-2) {
-        have_target_ = false;
-        changeFSMExecState(WAIT_TARGET, "FSM");
+        have_target_ = info->partial_;
+        changeFSMExecState(info->partial_ ? GEN_NEW_TRAJ : WAIT_TARGET, "FSM");
         return;
 
-      } else if ((end_pt_ - pos).norm() < no_replan_thresh_) {
+      } else if (!info->partial_ && remaining < no_replan_thresh_) {
         // cout << "near end" << endl;
         return;
 
@@ -296,37 +319,38 @@ void KinoReplanFSM::checkCollisionCallback(const ros::TimerEvent& e) {
   if (have_target_) {
     auto edt_env = planner_manager_->edt_environment_;
     auto only2D = planner_manager_->only2D();
-    auto obj_predictor = planner_manager_->obj_predictor_;
-    // DYNAMIC
-    if(planner_manager_->pp_.dynamic_)
-    {
-      edt_env->setObjPrediction(obj_predictor->getPredictionTraj());
-      edt_env->setObjScale(obj_predictor->getObjScale());
+    // Until a complete plan supplies an arrival time, a temporary obstacle
+    // at the distant goal is handled by search, not by moving the goal.
+    double time = -1.;
+    if (exec_state_ == EXEC_TRAJ && use_kino_replan_ && !info->partial_) {
+      const auto end = info->start_time_ + ros::Duration(info->duration_);
+      time = planner_manager_->predictionTime(std::max(ros::Time::now(), end));
     }
-    double dist = planner_manager_->pp_.dynamic_ ?
-        edt_env->evaluateCoarseEDT(end_pt_, /* time to program start + */ info->duration_, only2D) :
-        edt_env->evaluateCoarseEDT(end_pt_, -1.0, only2D);
+    const auto clearance = [&](Eigen::Vector3d point) {
+      if (only2D) point.z() = edt_env->sdf_map_->getGroundHeight() + .5;
+      return edt_env->evaluateCoarseEDT(point, time, only2D);
+    };
+    double dist = clearance(end_pt_);
 
     //当前的end_pt_！发生了碰撞，那么就在终点附近重新找一个最好的无碰撞的end_pt_
     if (dist <= 0.3) {
       /* try to find a max distance goal around */
-      bool            new_goal = false;
       const double    dr = 0.5, dtheta = 30, dz = 0.3;
       double          new_x, new_y, new_z, max_dist = -1.0;
       Eigen::Vector3d goal;
 
       for (double r = dr; r <= 5 * dr + 1e-3; r += dr) {
-        for (double theta = -90; theta <= 270; theta += dtheta) {
-          for (double nz = 1 * dz; nz >= -1 * dz; nz -= dz) {
+        for (double theta = -90; theta < 270; theta += dtheta) {
+          const int layers = only2D ? 0 : 1;
+          for (int layer = layers; layer >= -layers; --layer) {
 
-            new_x = end_pt_(0) + r * cos(theta / 57.3);
-            new_y = end_pt_(1) + r * sin(theta / 57.3);
-            new_z = end_pt_(2) + nz;
+            new_x = end_pt_(0) + r * cos(theta * M_PI / 180.);
+            new_y = end_pt_(1) + r * sin(theta * M_PI / 180.);
+            new_z = end_pt_(2) + layer * dz;
+            if (only2D && !edt_env->sdf_map_->isInMap2D(Eigen::Vector2d(new_x, new_y))) continue;
 
             Eigen::Vector3d new_pt(new_x, new_y, new_z);
-            dist = planner_manager_->pp_.dynamic_ ?
-                edt_env->evaluateCoarseEDT(new_pt, /* time to program start+ */ info->duration_, only2D) :
-                edt_env->evaluateCoarseEDT(new_pt, -1.0, only2D);
+            dist = clearance(new_pt);
 
             if (dist > max_dist) {
               /* reset end_pt_ */
@@ -344,16 +368,15 @@ void KinoReplanFSM::checkCollisionCallback(const ros::TimerEvent& e) {
         end_pt_      = goal;
         have_target_ = true;
         end_vel_.setZero();
+        planner_manager_->resetTopoPathContainer();
 
         if (exec_state_ == EXEC_TRAJ) {
           changeFSMExecState(REPLAN_TRAJ, "SAFETY");
         }
 
         visualization_->drawGoal(end_pt_, 0.3, Eigen::Vector4d(1, 0, 0, 1.0));
-      } else {
-        // have_target_ = false;
-        // cout << "Goal near collision, stop." << endl;
-        // changeFSMExecState(WAIT_TARGET, "SAFETY");
+      } else if (exec_state_ == EXEC_TRAJ) {
+        // Before the first successful plan there is no old acceleration to sample.
         cout << "goal near collision, keep retry" << endl;
         changeFSMExecState(REPLAN_TRAJ, "FSM");
 
@@ -412,6 +435,7 @@ bool KinoReplanFSM::callKinodynamicReplan() {
       planner_manager_->kinodynamicReplan(start_pt_, start_vel_, start_acc_, end_pt_, end_vel_, start_yaw_, end_yaw_, start_change_);
   start_change_.resize(0);
   if (plan_success) {
+    last_plan_time_ = 0.;
 
     planner_manager_->planYaw(start_yaw_, end_yaw_);
 

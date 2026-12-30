@@ -234,6 +234,11 @@ VehicleCheck checkVehicle(const Spline& s, const Vehicle& car, double initial_ya
     else if (segment.holding) heading = segment.heading;
     result.yaw.push_back(heading);
   }
+  // Uniform cubic endpoint weights are (1,4,1)/6. Reflect only the
+  // exterior controls to interpolate the first and last headings.
+  auto& yaw = result.yaw;
+  yaw.front() = 2 * yaw[1] - yaw[2];
+  yaw.back() = 2 * yaw[n-2] - yaw[n-3];
   return result;
 }
 }  // namespace tgh

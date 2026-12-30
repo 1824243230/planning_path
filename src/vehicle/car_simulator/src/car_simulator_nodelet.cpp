@@ -103,7 +103,6 @@ class Nodelet : public nodelet::Nodelet {
   {
       input_(0) = msg->linear.x;
       input_(1) = msg->angular.z;
-      car.state(3) = msg->linear.x;
       last_cmd_time_ = ros::Time::now();
   }
 
@@ -130,6 +129,9 @@ class Nodelet : public nodelet::Nodelet {
       input_.setZero();// 如果有0.1s没有收到新的cmd，则值令设定为0
     }
       
+    // Differential drive takes speed directly, including a timed-out zero.
+    // Bicycle drive instead keeps integrating its longitudinal acceleration.
+    if (use_teb_) car.state(3) = input_(0);
     car.step(input_, 1.0 / odom_rate_);
     // std::cout << "-----|step后：----|" << car.state.transpose() << std::endl;
     //将car的状态作为Odometry数据发送出来可视化

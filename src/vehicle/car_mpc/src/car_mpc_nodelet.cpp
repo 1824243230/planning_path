@@ -493,44 +493,18 @@ class Nodelet : public nodelet::Nodelet {
       handover_.accept(*msg, ros::Time::now());
       return;
     }
-    // parse pos traj
-    Eigen::MatrixXd pos_pts(msg->pos_pts.size(), 3);
-    Eigen::VectorXd knots(msg->knots.size());
-    for (size_t i = 0; i < msg->knots.size(); ++i) {
-      knots(i) = msg->knots[i];
-    }
-    for (size_t i = 0; i < msg->pos_pts.size(); ++i) {
-      pos_pts(i, 0) = msg->pos_pts[i].x;
-      pos_pts(i, 1) = msg->pos_pts[i].y;
-      pos_pts(i, 2) = msg->pos_pts[i].z;
-    }
-
-    //这里的0.1是节点的internal，是随便给的，setKnot会将这里设置的0.1替换
-    NonUniformBspline pos_traj(pos_pts, msg->order, 0.1);
-    pos_traj.setKnot(knots);
-
-    // parse yaw traj
-    Eigen::MatrixXd yaw_pts(msg->yaw_pts.size(), 1);
-    for (size_t i = 0; i < msg->yaw_pts.size(); ++i) {
-      yaw_pts(i, 0) = msg->yaw_pts[i];
-    }
-    NonUniformBspline yaw_traj(yaw_pts, msg->order, msg->yaw_dt);
-
-    start_time_ = msg->start_time;
-    traj_id_ = msg->traj_id;
-
-    traj_.clear();
-    traj_.push_back(pos_traj);
-    traj_.push_back(traj_[0].getDerivative());
-    traj_.push_back(traj_[1].getDerivative());
-    traj_.push_back(yaw_traj);
-    traj_.push_back(yaw_traj.getDerivative());
-
-    traj_duration_ = traj_[0].getTimeSum();
-    // mpcPtr_->setBsplineTraj(traj_);   //在mpc的循环里面才设置轨迹
-    // double traj_duration_yaw = yaw_traj.getTimeSum();
-    //虽然控制点的节点向量不同，但是duration是相同的
-    // std::cout << "position duration: " << traj_duration_ << ", yaw duration: " << traj_duration_yaw << std::endl;
+    // Decode a single legacy message with the same knot, duration and
+    // finite-value checks. Legacy tracking still loads immediately and
+    // does not enforce research sequence ordering across messages.
+    fast_planner::TrajectoryHandover decoder;
+    const ros::Time now = ros::Time::now();
+    if (!decoder.accept(*msg, now)) return;
+    auto* decoded = decoder.current(std::max(now, msg->start_time));
+    if (!decoded) return;
+    start_time_ = decoded->start;
+    traj_id_ = decoded->id;
+    traj_duration_ = decoded->duration;
+    traj_ = std::move(decoded->curves);
     receive_traj_ = true;
     init_path_set_ = false;
 

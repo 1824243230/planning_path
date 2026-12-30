@@ -49,6 +49,12 @@ target_link_libraries(localPlanner ${catkin_LIBRARIES} ${PCL_LIBRARIES})
 target_link_libraries(pathFollower ${catkin_LIBRARIES} ${PCL_LIBRARIES})
 target_link_libraries(pathExecution ${catkin_LIBRARIES} ${PCL_LIBRARIES})
 
+if(CATKIN_ENABLE_TESTING)
+  find_package(rostest REQUIRED)
+  catkin_install_python(PROGRAMS test/test_path_follower.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  add_rostest(test/path_follower.test DEPENDENCIES pathFollower)
+endif()
+
 install(TARGETS localPlanner pathFollower pathExecution
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch paths DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

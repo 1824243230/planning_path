@@ -1,0 +1,9 @@
+<launch>
+  <node pkg="local_planner" type="pathFollower" name="pathFollower" required="true">
+    <param name="autonomyMode" value="true"/>
+    <param name="twoWayDrive" value="false"/>
+    <param name="pubSkipNum" value="1"/>
+    <param name="maxAccel" value="1.5"/>
+  </node>
+  <test pkg="local_planner" type="test_path_follower.py" test-name="path_follower" time-limit="30"/>
+</launch>

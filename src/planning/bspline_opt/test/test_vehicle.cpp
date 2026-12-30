@@ -10,7 +10,13 @@ TEST(VehicleCheck, vehicle_bounds) {
   v.steering_rate = 100;
   EXPECT_FALSE(checkVehicle(bend, v, 0).ok);
   v.steering = std::atan(1.1);
-  EXPECT_TRUE(checkVehicle(bend, v, 0).ok);
+  const auto checked = checkVehicle(bend, v, 0);
+  ASSERT_TRUE(checked.ok);
+  // The tracker evaluates a uniform cubic yaw, including at both ends.
+  const auto& q = checked.yaw;
+  ASSERT_EQ(4u, q.size());
+  EXPECT_NEAR(0., (q[0]+4*q[1]+q[2])/6, 1e-10);
+  EXPECT_NEAR(std::atan2(2.1,1.), (q[1]+4*q[2]+q[3])/6, 1e-10);
   v.steering_rate = 0.01;
   EXPECT_FALSE(checkVehicle(bend, v, 0).ok);
   v = Vehicle{};

@@ -1,0 +1,20 @@
+<launch>
+  <param name="/use_sim_time" value="true"/>
+  <node pkg="nodelet" type="nodelet" name="car_simulator" args="standalone car_simulator/Nodelet" required="true">
+    <rosparam ns="simulator">
+      {init_state_x: 0.0, init_state_y: 0.0, init_state_z: 0.1, phi: 0.0,
+       wheel_base: 0.7, Diff_Model: true, offset_gazebo_world_x: 20.0, offset_gazebo_world_y: 0.0}
+    </rosparam>
+    <remap from="~odom_test" to="/car_odom"/>
+    <remap from="~cmd_ros" to="/cmd_vel"/>
+  </node>
+  <node pkg="nodelet" type="nodelet" name="car_mpc" args="standalone car_mpc/Nodelet" required="true">
+    <rosparam ns="car_mpc">
+      {dt: 0.03, wheel_base: 0.7, rho: 0.1, N: 30, rhoN: 3.0, v_max: 2.0,
+       a_max: 1.5, delta_max: 35.5, ddelta_max: 2.5, verbose: false, Diff_Model: true}
+    </rosparam>
+    <remap from="~odometry" to="/car_odom"/>
+    <remap from="~cmd" to="/car/cmd"/>
+  </node>
+  <test pkg="car_mpc" type="test_legacy_vehicle.py" test-name="legacy_vehicle" time-limit="30"/>
+</launch>

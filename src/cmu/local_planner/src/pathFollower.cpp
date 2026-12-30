@@ -98,8 +98,6 @@ double switchTime = 0;
 
 Eigen::Vector3d lastest_goal_;
 bool arrive_goal_ = false;
-bool arrive_goal_pos_ = false;
-bool near_goal_ = false;
 
 nav_msgs::Path path;  //这个应该是在全局坐标系下的？得看看是谁发布的，我感觉像是在机器人坐标系下的
 
@@ -206,8 +204,6 @@ void goalHandler(const geometry_msgs::PoseStampedConstPtr& msg)
 
   lastest_goal_ = goal;
   arrive_goal_ = false;
-  arrive_goal_pos_ = false;
-  near_goal_ = false;
 }
 
 
@@ -294,18 +290,9 @@ int main(int argc, char **argv) {
             double dxGoal = vehicleX - lastest_goal_.x();
             double dyGoal = vehicleY - lastest_goal_.y();
             double dist_to_goal = sqrt(dxGoal * dxGoal + dyGoal * dyGoal);
-            if (!arrive_goal_pos_ && dist_to_goal < 0.2) {
-                arrive_goal_pos_ = true;
-                near_goal_ = true; // 表示已经到了目标周围，后续的终点就直接设置为goal。这是防止arrive_goal_pos_判定之后，又晃来晃去到不了终点
-            }
-            else
-            {
-                arrive_goal_pos_ = false;
-            }
-            if (arrive_goal_pos_) {
-
-                // ROS_WARN("Arrived at goal position, waiting for orientation to match goal orientation.");
-                // 停止移动
+            if (dist_to_goal < 0.2) {
+                // 在终点范围内持续原地对齐，新目标到来时从零速起步。
+                vehicleSpeed = 0;
                 cmd_vel.linear.x = 0;
 
                 // 计算朝向差
@@ -321,7 +308,7 @@ int main(int argc, char **argv) {
                     cmd_vel.angular.z = std::max(-1.0, std::min(1.0, cmd_vel.angular.z));
                 } else {
                     cmd_vel.angular.z = 0;
-                    arrive_goal_ = true; // 这个是最终的判断，这个为true了，就不再发布速度了，只有当新的goal进来才会重置
+                    arrive_goal_ = true; // 持续发布零速度，直到收到新目标。
                 }
                 pubSpeed.publish(cmd_vel);
                 status = ros::ok();
@@ -420,12 +407,6 @@ int main(int argc, char **argv) {
                     vehicleSpeed += maxAccel * (dist_to_goal < 0.8 ? 1.6 : 1.0) / cmd_rate;
                 }
             }
-
-            // if (near_goal_)
-            // {
-            //     if (vehicleSpeed > 0) vehicleSpeed = 0.5 * dist_to_goal;
-            //     else if (vehicleSpeed < 0) vehicleSpeed = -0.5 * dist_to_goal;
-            // }
 
             if (odomTime < stopInitTime + stopTime && stopInitTime > 0) {
                 vehicleSpeed = 0;

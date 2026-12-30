@@ -11,8 +11,8 @@ struct Motion {
 using StateKey=std::array<long long,6>;
 using SweptCheck=std::function<bool(const std::vector<Vec>&,double,double)>;
 
-// Time-indexed research branch of KinodynamicAstar2D. No shared open
-// list, static guide cache or length-based resampling across trials.
+// Time-layered beam search for the research planner. Independent rollouts
+// retain the timing of each control and any stationary prefix.
 class TimedSearch {
  public:
   TimedSearch(Vehicle car,double grid,SweptCheck check):car_(car),grid_(grid),check_(std::move(check)){}

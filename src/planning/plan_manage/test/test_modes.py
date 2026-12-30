@@ -54,11 +54,23 @@ class LaunchModes(unittest.TestCase):
             self.assertFalse({'/localPlanner', '/research_guard'} & nodes)
             self.assertEqual('/rvizvisualisation' in nodes, not extra)
             self.assertTrue(p[PLANNER + 'fsm/B_Spline_LocalPlanner'])
+            self.assertEqual(0, p[PLANNER + 'manager/dynamic_environment'])
             self.assertTrue(p['/use_sim_time'])
             self.assertEqual(p[SIM + 'wheel_base'], 0.5)
             self.assertEqual(p[MPC + 'car_mpc/delta_max'], 45.0)
             for ns in (PLANNER, MPC, '/traj_server/'):
                 self.assertFalse(p[ns + 'research/enabled'])
+
+    def test_legacy_prediction_parameters(self):
+        _, p = self.resolve('kino_replan.launch', 'B_Spline_LocalPlanner:=true',
+                            'sim_pose:=true', 'dynamic_environment:=1', 'prediction_obj_num:=2')
+        self.assertEqual(1, p[PLANNER + 'manager/dynamic_environment'])
+        self.assertEqual(2, p[PLANNER + 'prediction/obj_num'])
+        self.assertFalse(p[PLANNER + 'research/enabled'])
+        bad = self.launch('--nodes', 'kino_replan.launch', 'B_Spline_LocalPlanner:=true',
+                          'dynamic_environment:=1', 'prediction_obj_num:=0')
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn('invalid_legacy_prediction', bad.stderr)
 
     def test_mode_guard_real(self):
         for entry in ('kino_replan_real.launch', 'kino_replan_real_reuse.launch'):

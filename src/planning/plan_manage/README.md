@@ -55,7 +55,7 @@ roslaunch plan_manage dynamic_research.launch read_only:=true
 - `/tgh_research/decision` 记录感知时间、轨迹编号、实际采用、候选、分支、超时及首次冲突。停车验证失败时查看 `stop_reason`、`stop_blocker`、`stop_x`、`stop_y`，它们与候选失败原因分开。未验证停车一律按失败计入评测。
 - 仿真入口、回放、批量实验和失败计分见 [评测说明](../../tools/traj_analysis/README.md)。启用研究功能并不代表四场景或完整对照试验已通过。
 
-可用以下命令离线核对展开后的最终参数，或在相同场景运行原版 TGH 对照。原入口保留 CMU 默认值。
+可用以下命令离线核对展开后的最终参数，或在相同场景运行 TGH 的 Kinodynamic A* 分支。旧入口默认启用 CMU。
 
 ```bash
 roslaunch --dump-params plan_manage dynamic_research.launch wheel_base:=0.7 max_steering_angel:=35.5
@@ -74,18 +74,26 @@ roslaunch plan_manage kino_replan.launch B_Spline_LocalPlanner:=true sim_pose:=t
 
 ### 在旧版 TGH 入口运行 KinodynamicAstar2D
 
-默认的 `./run_dynamic.sh` 仍用 `TimedSearch` 做局部规划。要在仿真中运行 [KinodynamicAstar2D](../path_searching/src/kinodynamic_astar_2D.cpp)，请先编译，再从仓库根目录启动旧版 B 样条分支。
+默认的 `./run_dynamic.sh` 使用 [TimedSearch](../path_searching/src/timed_search.cpp) 做局部规划。它先按加速和停车约束生成速度序列，再按时间逐层搜索转向，每层最多保留 5 个状态。研究模式使用目标的平面位置，末端航向跟随轨迹。要在仿真中运行 [KinodynamicAstar2D](../path_searching/src/kinodynamic_astar_2D.cpp)，请先编译，再从仓库根目录启动旧版 B 样条分支。
 
 ```bash
 source .catkin_ws/devel/setup.bash
 roslaunch plan_manage kino_replan.launch B_Spline_LocalPlanner:=true sim_pose:=true
 ```
 
-搜索以拓扑路径为引导，用位置、航向和有符号速度 `(x, y, yaw, v)` 区分状态。每段保持纵向加速度和前轮转角恒定，沿直线或圆弧推进。普通扩展和 Dubins 直连都检查碰撞、速度上限 `max_vel` 和合加速度上限 `max_acc`（同时计入纵向和横向分量）。只有显式调用搜索接口并将 `dynamic` 设为 `true` 时，搜索才把时间加入状态索引并按到达时刻查询障碍物预测。
+搜索以拓扑路径为引导，用位置、航向和有符号速度 `(x, y, yaw, v)` 区分状态。每段保持纵向加速度和前轮转角恒定，沿直线或圆弧推进。普通扩展和 Dubins 直连都检查碰撞、速度上限 `max_vel` 和合加速度上限 `max_acc`（同时计入纵向和横向分量）。
+
+旧版 B 样条分支默认仅查询地图。已有编号障碍物数据时，可在上述命令后加 `dynamic_environment:=1 prediction_obj_num:=2`。此例需要通过 `/dynamic/obj` 提供两个物体的尺寸，并分别向 `/dynamic/pose_0` 和 `/dynamic/pose_1` 提供位置。每个物体至少需要两次接收时间递增的位置观测，数据不全时无法确认净距。默认研究模式使用点云推断运动，独立于这个开关。
+
+启用编号物体预测后，首次搜索和重试都把时间加入状态索引，按到达时刻查询恒速预测。发布前按重定时后的样条每隔 0.02 秒检查一次，并检查终点，净距至少为 `max(search_2D/obs_dis, 0.15 m)`。执行期间的前向检查步长同为 0.02 秒，净距阈值为 0.15 m。只有已规划到最终目标时，才依据预计到达时刻的动态占用判断是否需要替换受阻目标。
 
 设纵向加速度为 `a`、前轮转角为 `δ`、轴距为 `L`。在时长 `dt` 内，速度变为 `v + a·dt`，有符号行驶距离为 `s = v·dt + a·dt²/2`，航向变化为 `s·tan(δ)/L`。转弯时横向加速度为 `v²·tan(δ)/L`，搜索用段内最大车速检查合加速度。换向必须经过零速状态。
 
 每段代价为 `(w_time + a²)·dt`，再按配置乘上转弯、转角变化和倒车的惩罚系数。启发项通过剩余路程、当前速度、目标速度和加减速上限估算时间。拓扑引导和启发权重会影响搜索顺序，不保证全局最优。
+
+旧版拓扑路径断开时，[二维栅格 A*](../path_searching/src/astar_2D.cpp) 尝试修补断点。它在起点高度搜索八邻域，累计路程和对角距离启发项均以米为单位。拓扑引导按路径长度、起始朝向偏差和与上次路径的平均偏离距离评分。只有同一目标可复用上次非空引导。
+
+车辆搜索首次尝试延续起始加速度，失败后保持起始位置、速度和航向，重新选择第一段控制。搜索达到局部视野边界时，轨迹末端朝向沿局部切线，状态机保留目标继续规划。到达终点的搜索才使用目标朝向。倒车扩展由 `search_2D/reverse_enable` 控制，默认关闭。单独打开搜索开关无法让后续 MPC 跟踪倒车轨迹。
 
 `search_2D/vel_resolution` 是速度分辨率（m/s）。`search_2D/acc_discrete_num` 指定正、负加速度各自的采样档数，取正整数，未设置时沿用 `search_2D/vel_discrete_num`。轨迹采样保留搜索中每段的原始时长，后续 B 样条优化仍可能调整时间。搜索不保证转角变化率或加加速度满足上限。
 

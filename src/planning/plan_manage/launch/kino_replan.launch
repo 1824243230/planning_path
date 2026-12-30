@@ -7,6 +7,8 @@
   <arg name="sim_pose" default="false"/>
 
   <arg name="research_enabled" default="false"/>
+  <arg name="dynamic_environment" default="0"/>
+  <arg name="prediction_obj_num" default="10"/>
   <arg name="read_only" default="false"/>
   <arg name="headless" default="false"/>
   <arg name="guard_log" default=""/>
@@ -68,6 +70,8 @@
 
   <!-- Fail during launch resolution, before either controller can run.
        ROS 1 has no assertion tag. An unresolved argument reports the failing condition. -->
+  <arg name="check_prediction" unless="$(eval dynamic_environment == 0 or (dynamic_environment == 1 and not research_enabled and B_Spline_LocalPlanner and prediction_obj_num > 0))"
+       value="$(arg invalid_legacy_prediction_requires_spline_and_positive_object_count)"/>
   <group if="$(arg research_enabled)">
     <arg name="check_mode" unless="$(eval sim_pose and B_Spline_LocalPlanner and not Diff_Model and perception_data_type == 2)"
          value="$(arg invalid_research_mode_requires_sim_pose_spline_lidar_bicycle)"/>
@@ -83,6 +87,8 @@
   <include file="$(find plan_manage)/launch/kino_algorithm.xml">
 
     <arg name="research_enabled" value="$(arg research_enabled)"/>
+    <arg name="dynamic_environment" value="$(arg dynamic_environment)"/>
+    <arg name="prediction_obj_num" value="$(arg prediction_obj_num)"/>
     <arg name="FilePath" value="$(arg FilePath)"/>
     <arg name="wheel_base_" value="$(arg wheel_base)"/> 
     <arg name="map_size_x_" value="$(arg map_size_x)"/>

@@ -7,8 +7,50 @@ namespace DynaVoro {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+TEST(GraphSearch, ImprovedOpenNodePrecedesMoreExpensiveGoal) {
+  using gvg::GraphNode;
+  gvg::Planner planner;
+  planner.init(std::make_shared<gvg::GVG>());
+  const auto start = std::make_shared<GraphNode>(0, 0, GraphNode::Strong);
+  const auto via = std::make_shared<GraphNode>(1, 0, GraphNode::Strong);
+  const auto mid = std::make_shared<GraphNode>(2, 0, GraphNode::Strong);
+  const auto goal = std::make_shared<GraphNode>(3, 0, GraphNode::Strong);
+  // Initially the goal is cheaper than the detour to mid. Expanding via
+  // lowers mid's score below the goal while both are still in OPEN.
+  start->addNeighbor(via, {});
+  start->addNeighbor(goal, {{0, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 2}, {3, 1}});
+  start->addNeighbor(mid, {{0, -1}, {0, -2}, {0, -3}, {1, -3}, {2, -3}, {2, -2}, {2, -1}});
+  via->addNeighbor(mid, {});
+  mid->addNeighbor(goal, {});
+  const std::vector<IntPoint> best{start->pos, via->pos, mid->pos, goal->pos};
+  ASSERT_TRUE(planner.serachPath(start, goal));
+  EXPECT_EQ(best, planner.getPath());
+  via->RemovedByPVS = true;
+  ASSERT_TRUE(planner.serachPath(start, goal));
+  EXPECT_EQ((std::vector<IntPoint>{start->pos, goal->pos}), planner.getPath());
+  EXPECT_EQ(GraphNode::NOT_EXPAND_GVG, via->node_state);
+  EXPECT_TRUE(via->parent.expired());
+  via->RemovedByPVS = false;
+  ASSERT_TRUE(planner.serachPath(start, goal));
+  EXPECT_EQ(best, planner.getPath());
+}
+
+TEST(GraphSearch, ReturnsGeometryOfCheapestParallelEdge) {
+  using gvg::GraphNode;
+  gvg::Planner planner;
+  planner.init(std::make_shared<gvg::GVG>());
+  const auto start = std::make_shared<GraphNode>(0, 0, GraphNode::Strong);
+  const auto goal = std::make_shared<GraphNode>(2, 0, GraphNode::Strong);
+  start->addNeighbor(goal, {{0, 1}, {1, 1}, {2, 1}}, false);
+  start->addNeighbor(goal, {{1, 0}}, false);
+  ASSERT_TRUE(planner.serachPath(start, goal));
+  EXPECT_EQ((std::vector<IntPoint>{{0, 0}, {1, 0}, {2, 0}}), planner.getFullPath());
+}
+
 // Check the legacy state independently of the public trial result.
 struct TrialState {
+  static void clearGraph(VoronoiLayer& layer) { layer.gvg_->getGraphs().clear(); }
+
   static void checkLegacy(VoronoiLayer& layer) {
     const Eigen::Vector3d start(-3., 0., 0.), goal(-2., 1., 0.);
     layer.path_data_.save_file_stream.open("/dev/null");
@@ -39,10 +81,43 @@ struct TrialState {
     for (const auto& graph : layer.gvg_->getGraphs())
       for (const auto& entry : graph) {
         EXPECT_FALSE(entry.second->RemovedByPVS);
+        EXPECT_EQ(gvg::GraphNode::NOT_EXPAND_GVG, entry.second->node_state);
+        EXPECT_TRUE(entry.second->parent.expired());
         for (const auto& edge : entry.second->neighbors) EXPECT_FALSE(edge.expired());
       }
   }
 };
+
+TEST(TrialPlan, EmptyGraphOnlyAllowsVisibleEndpoints) {
+  ros::NodeHandle nh("~");
+  VoronoiLayer layer(nh);
+  std::vector<char> cells(120 * 100, 0);
+  cells[50 * 120 + 60] = 1;
+  ASSERT_TRUE(layer.update_by_occupancy_map(cells, 120, 100));
+  TrialState::clearGraph(layer);
+  const Eigen::Vector3d start(-3.05, 0., -1.), direct(-2.01, 1.02, 2.);
+  ASSERT_TRUE(layer.plan(start, direct, 0., Clock::now() + 100ms));
+  const auto paths = layer.getVoroPaths(1.);
+  ASSERT_EQ(1u, paths.size());
+  EXPECT_EQ((std::vector<Eigen::Vector3d>{{-3.05, 0., 1.}, {-2.01, 1.02, 1.}}), paths[0]);
+  EXPECT_FALSE(layer.plan(start, {3., 0., 0.}, 0., Clock::now() + 100ms));
+  EXPECT_TRUE(layer.getVoroPaths(0.).empty());
+}
+
+TEST(TrialPlan, ResizedEmptyMapReplacesPreviousDistances) {
+  ros::NodeHandle nh("~");
+  VoronoiLayer layer(nh);
+  std::vector<char> cells(120 * 100, 0);
+  cells[50 * 120 + 50] = 1;
+  ASSERT_TRUE(layer.update_by_occupancy_map(cells, 120, 100));
+  EXPECT_NEAR(.5, layer.getESDF(53, 54), 1e-6);
+  // Same cell count, different stride. The old obstacle is gone and the
+  // closest boundary is 49 cells from the center of the new map.
+  cells[50 * 120 + 50] = 0;
+  ASSERT_TRUE(layer.update_by_occupancy_map(cells, 100, 120));
+  EXPECT_NEAR(4.9, layer.getESDF(50, 60), 1e-6);
+  EXPECT_FALSE(layer.update_by_occupancy_map(cells, 100, 120));
+}
 
 TEST(TrialPlan, LegacyPublicationAndHistory) {
   ros::NodeHandle nh("~");
@@ -83,6 +158,7 @@ TEST(TrialPlan, NoSideEffectsOrStalePaths) {
   ASSERT_TRUE(search());
   auto paths = layer.getVoroPaths(0.);
   ASSERT_FALSE(paths.empty());
+  EXPECT_LE(paths.size(), 3u);
   ASSERT_GT(paths.front().size(), 2u);
   EXPECT_FALSE(layer.plan(start, detour, 0., Clock::now()));
   EXPECT_TRUE(layer.getVoroPaths(0.).empty());

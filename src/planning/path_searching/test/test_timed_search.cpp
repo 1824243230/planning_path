@@ -2,6 +2,16 @@
 #include "path_searching/timed_search.h"
 using namespace tgh;
 
+TEST(Search, invalid_initial_steering_or_time_cannot_start_an_arc) {
+  Vehicle car;
+  TimedSearch search(car,.1,[](const auto&,double,double){return true;});
+  Motion start{{0,0},0.,1.,car.steering+.01,1.},end;
+  EXPECT_FALSE(search.advance(start,1.,car.steering,.1,end));
+  start.steering=0.;
+  start.time=NAN;
+  EXPECT_FALSE(search.advance(start,1.,0.,.1,end));
+}
+
 TEST(Search, timed_search) {
   Vehicle car{.7,35.5*M_PI/180,2,1.5,2.5};
   EXPECT_NEAR(car.radius(),.7/std::tan(35.5*M_PI/180),1e-10);

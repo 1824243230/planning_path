@@ -179,7 +179,7 @@ void FastPlannerManager::initPlanModules(ros::NodeHandle& nh) {
   nh.param("manager/max_vel", pp_.max_vel_, -1.0);
   nh.param("manager/max_acc", pp_.max_acc_, -1.0);
   nh.param("manager/max_jerk", pp_.max_jerk_, -1.0);
-  nh.param("manager/dynamic_environment", pp_.dynamic_, -1);//这个是表示当前的环境是不是动态的，如果是动态的，那么就要使用动态的信息
+  nh.param("manager/dynamic_environment", pp_.dynamic_, 0);
   nh.param("manager/clearance_threshold", pp_.clearance_, -1.0);
   nh.param("manager/local_segment_length", pp_.local_traj_len_, -1.0);
   nh.param("manager/control_points_distance", pp_.ctrl_pt_dist, -1.0);
@@ -214,6 +214,10 @@ void FastPlannerManager::initPlanModules(ros::NodeHandle& nh) {
   {
     obj_predictor_.reset(new ObjPredictor(nh));
     obj_predictor_->init();
+    // The predictor updates these shared containers in place. They must
+    // be available even when planning precedes the first safety timer.
+    edt_environment_->setObjPrediction(obj_predictor_->getPredictionTraj());
+    edt_environment_->setObjScale(obj_predictor_->getObjScale());
   }
 
 
@@ -253,10 +257,13 @@ void FastPlannerManager::setGlobalWaypoints(vector<Eigen::Vector3d>& waypoints) 
   plan_data_.global_waypoints_ = waypoints;
 }
 
-//对已有的轨迹进行碰撞检测
-//当前点是cur_pt，然后进入循环，fut_pt是往前0.02s采样的路径点
-//如果fut_pt到障碍物的距离dist小于0.1，那么就说明碰撞了，并返回这个dist
-//如果fut_pt到cur_pt的距离超过6m，则不再进行碰撞检查，节约时间
+bool FastPlannerManager::hasTrajectoryClearance(Eigen::Vector3d point, double elapsed, double clearance) const {
+  const double time = predictionTime(local_data_.start_time_ + ros::Duration(elapsed));
+  const double distance = edt_environment_->evaluateCoarseEDT(point, time, only2D_);
+  return std::isfinite(distance) && distance >= clearance;
+}
+
+// 每隔 0.02 秒检查一次。发生碰撞时返回上一采样点距当前位置的直线距离。
 bool FastPlannerManager::checkTrajCollision(double& distance) {
 
   double t_now = (ros::Time::now() - local_data_.start_time_).toSec();
@@ -272,9 +279,7 @@ bool FastPlannerManager::checkTrajCollision(double& distance) {
   while (radius < 6.0 && t_now + fut_t < local_data_.duration_) {
     fut_pt = local_data_.position_traj_.evaluateDeBoor(tm + t_now + fut_t);
 
-    double dist = edt_environment_->evaluateCoarseEDT(fut_pt, -1.0, this->only2D());
-    // 注意，这个
-    if (dist < 0.15) {
+    if (!hasTrajectoryClearance(fut_pt, t_now + fut_t, .15)) {
       distance = radius;
       return false;
     }
@@ -357,18 +362,25 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   
   t_topo = (ros::Time::now() - t1).toSec();
   t1                    = ros::Time::now(); //更新当前时间
-  static vector<Eigen::Vector3d> guide_path_last;
-  if(!plan_data_.topo_guide_path_.empty()) guide_path_last = plan_data_.topo_guide_path_;
-  else ROS_WARN("[Topo]: No guide path found, using last one.");
+  if (!plan_data_.topo_guide_path_.empty()) {
+    last_guide_ = plan_data_.topo_guide_path_;
+  } else if (!last_guide_.empty()) {
+    ROS_WARN("[Topo]: Reusing the previous guide for this goal.");
+  }
   kino_path_finder_->reset();
-  kino_path_finder_->setGuidePath(guide_path_last);
-  int status = kino_path_finder_->search(start_pt, start_vel, start_acc, start_yaw(0), end_pt, end_vel, end_yaw(0), true);
+  kino_path_finder_->setGuidePath(last_guide_);
+  const double stamp = predictionTime(local_data_.start_time_);
+  const auto search = [&](bool initial) {
+    return kino_path_finder_->search(start_pt, start_vel, start_acc, start_yaw(0),
+                                     end_pt, end_vel, end_yaw(0), initial, pp_.dynamic_, stamp);
+  };
+  int status = search(true);
   if (status == KinodynamicAstar2D::NO_PATH) {
     cout << "[kino replan]: kinodynamic search fail!" << endl;
 
     // 重试时允许重新选择首段控制，保持相同的起始位置、航向和速度。
     kino_path_finder_->reset();
-    status = kino_path_finder_->search(start_pt, start_vel, start_acc, start_yaw(0), end_pt, end_vel, end_yaw(0), false);
+    status = search(false);
 
     if (status == KinodynamicAstar2D::NO_PATH) {
       cout << "[kino replan]: Can't find path!! in retry." << endl;
@@ -604,6 +616,15 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   // }
 
   double tn = pos.getTimeSum();
+  if (pp_.dynamic_) {
+    // Smoothing and retiming can move a crossing into the obstacle's
+    // arrival window. Check the actual published times, including the end.
+    if (!(tn > 0.) || !std::isfinite(tn)) return false;
+    const double clearance = std::max(.15, kino_path_finder_->obstacleClearance());
+    for (double t = 0.; t < tn; t += .02)
+      if (!hasTrajectoryClearance(pos.evaluateDeBoorT(t), t, clearance)) return false;
+    if (!hasTrajectoryClearance(pos.evaluateDeBoorT(tn), tn, clearance)) return false;
+  }
 
   cout << "[kino replan]: Reallocate ratio: " << tn / to << endl;
   if (tn / to > 3.0) ROS_ERROR("reallocate error.");
@@ -613,6 +634,7 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   // save planned results
 
   local_data_.position_traj_ = pos;
+  local_data_.partial_ = status == KinodynamicAstar2D::REACH_HORIZON;
 
   double t_total = t_search + t_opt + t_adjust;
   cout << "[kino replan]: total time [ms]: " << t_total_e * 1000 << ", topo: " << t_topo * 1000 << ", search: " << t_search * 1000 << ", optimize: " << t_opt * 1000
@@ -1032,10 +1054,11 @@ void FastPlannerManager::planYaw(const Eigen::Vector3d& start_yaw, const Eigen::
       dt_yaw, (1 / 3.0) * dt_yaw * dt_yaw;
   yaw.block(0, 0, 3, 1) = states2pts * Eigen::Vector3d(last_yaw, 0.0, 0.0);
 
-  Eigen::Vector3d end_v = local_data_.velocity_traj_.evaluateDeBoorT(duration - 0.1);
-  Eigen::Vector3d end_yaw(atan2(end_v(1), end_v(0)), 0, 0);
-  // 注意这里end_yaw直接用外部输入的了
-  end_yaw = end_yaw_traj;
+  Eigen::Vector3d end_yaw = end_yaw_traj;
+  if (local_data_.partial_) {
+    const Eigen::Vector3d v = local_data_.velocity_traj_.evaluateDeBoorT(duration);
+    end_yaw << (v.head<2>().norm() > 1e-6 ? atan2(v.y(), v.x()) : last_yaw_record), 0., 0.;
+  }
   calcNextYaw(last_yaw, end_yaw(0));
   if((end_yaw(0) - last_yaw_record) < -1.5 * M_PI) end_yaw(0) += 2*M_PI;
   else if((end_yaw(0) - last_yaw_record) > 1.5 * M_PI) end_yaw(0) -= 2*M_PI;

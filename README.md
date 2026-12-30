@@ -1,6 +1,6 @@
 # TGH-Planner 与 EGVG
 
-面向非完整约束车辆的二维导航工程。EGVG 提供全局拓扑路线，局部规划器结合激光点云、障碍物运动预测和车辆约束生成 B 样条轨迹，MPC 负责跟踪。默认入口运行动态规划仿真。
+面向非完整约束车辆的二维导航工程。EGVG 提供全局拓扑路线，局部规划器结合激光点云、障碍物运动预测和车辆约束生成 B 样条轨迹，MPC 负责跟踪。默认入口运行动态避障仿真。
 
 ## 启动导航
 
@@ -47,13 +47,21 @@ Catkin 只扫描 `src/`。ROS 包名保持不变，启动文件通过 `$(find �
 
 ## 运行模式与数据
 
-默认研究模式使用 `C3`、`P3` 和仿真位姿。详细参数、只读回放、停车诊断见[规划器说明](src/planning/plan_manage/README.md)。加载工作区后，可单独启动原版 TGH 对照。
+全局选路先检查直连，必要时在 [EGVG 拓扑图](src/planning/dynavoro/include/dvr/GVG.h) 上用 A* 搜索。局部算法由启动入口和参数决定。
+
+| 启动方式 | 局部规划和控制 | 目标处理 |
+| --- | --- | --- |
+| `./run_dynamic.sh` 或 `dynamic_research.launch` | 默认 C3、P3。[TimedSearch](src/planning/path_searching/src/timed_search.cpp) 按时间分层做束搜索，每层最多保留 5 个状态，随后优化 B 样条并用 MPC 跟踪 | 按平面位置停车，末端朝向由轨迹决定 |
+| `kino_replan.launch B_Spline_LocalPlanner:=true sim_pose:=true` | [KinodynamicAstar2D](src/planning/path_searching/src/kinodynamic_astar_2D.cpp) 搜索加速度和转角，再拟合、优化 B 样条并用 MPC 跟踪 | 手动目标指定平面位置、朝向和零终速 |
+| `kino_replan.launch` 默认参数 | [CMU](src/cmu/local_planner/) 对预生成路径进行筛选，由 `pathFollower` 输出速度指令 | 进入目标邻域后停车对齐朝向 |
+
+详细参数、只读回放、停车诊断见[规划器说明](src/planning/plan_manage/README.md)。要单独运行 TGH 的 Kinodynamic A* 分支，加载工作区后执行以下命令。
 
 ```bash
 roslaunch plan_manage kino_replan.launch B_Spline_LocalPlanner:=true sim_pose:=true
 ```
 
-- `B_Spline_LocalPlanner:=false` 使用 CMU 局部规划。旧入口的 `sim_pose:=false` 使用 Gazebo 物理驱动，需要先单独构建并加载 [RotorS 插件](third_party/rotors/)。默认动态导航使用车辆运动学仿真，无需构建 RotorS。
+- 运行仓库自带的 CMU 仿真时，保留旧入口的 `B_Spline_LocalPlanner:=false sim_pose:=false`。该组合启动点云转换节点并使用 Gazebo 物理驱动，需要先单独构建并加载 [RotorS 插件](third_party/rotors/)。默认动态导航使用车辆运动学仿真，无需构建 RotorS。
 - 原版的定点路线见 [waypts_2d.yaml](src/planning/plan_manage/config/waypts_2d.yaml)，将 [kino_replan.launch](src/planning/plan_manage/launch/kino_replan.launch) 的 `waypoint_type` 设为 `waypts-target-2D` 后，用 RViz 目标触发。
 - 旧模式的 `FilePath` 默认指向 ROS 节点工作目录，通常是 `~/.ros/`。可传入 `FilePath:="$PWD/outputs"` 指定保存位置。在 [kino_algorithm.xml](src/planning/plan_manage/launch/kino_algorithm.xml) 中启用 `manager/save_traj_info` 后，B 样条记录写入该位置的 `bspline_data/`。批量评测由 `--out` 指定独立目录。
 - 独立的 [Gazebo 记录器](src/simulation/gazebo_simulator/launch/record_gazebo_data.launch) 读取 `world → SQ01s` 位姿并发布预设目标。默认在节点工作目录写入 `gazebo_traj_real.txt`，可通过 `output_file` 指定路径。

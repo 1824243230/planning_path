@@ -156,6 +156,56 @@ void checkImprovements() {
 }
 TEST(GridAstar, lower_cost_reorders_open_nodes) { checkImprovements<Astar2D>(); checkImprovements<Astar>(); }
 
+template <typename Planner>
+void checkMetricCost() {
+  Planner planner;
+  configure(planner);
+  planner.resolution_ = .25;
+  planner.inv_resolution_ = 4.;
+  ASSERT_EQ(Planner::REACH_END, search(planner, {1.125, 1.125, .125}, {3.125, 2.125, .125}));
+  double length = 0.;
+  for (const auto* node : planner.path_nodes_) {
+    if (node->parent) length += (node->position - node->parent->position).norm();
+    ASSERT_NEAR(length, node->g_score, 1e-10);
+  }
+  EXPECT_GT(length, 1.);
+}
+TEST(GridAstar, grid_metric_uses_metres_at_submetre_resolution) {
+  checkMetricCost<Astar2D>();
+  checkMetricCost<Astar>();
+}
+
+template <typename Planner>
+void checkFullPool() {
+  Planner planner;
+  configure(planner);
+  planner.allocate_num_ = 2;
+  planner.path_node_pool_.resize(2);
+  // On a single layer the first southwest neighbor already falls inside
+  // the one-cell termination tolerance. No third node is necessary.
+  planner.map_size_3d_.z() = 1.;
+  ASSERT_EQ(Planner::REACH_END, search(planner, {3.5, 3.5, .5}, {1.5, 1.5, .5}));
+  EXPECT_EQ(2u, planner.getPath().size());
+  EXPECT_EQ(Planner::NO_PATH, search(planner, {3.5, 3.5, .5}, {6.5, 6.5, .5}));
+}
+TEST(GridAstar, full_pool_preserves_queued_goals) {
+  checkFullPool<Astar2D>();
+  checkFullPool<Astar>();
+}
+
+TEST(GridAstar, planar_goal_is_checked_on_the_start_layer) {
+  Astar2D planner;
+  configure(planner);
+  const Vector3d start(1.5, 2.5, .5), goal(5.5, 2.5, 3.5);
+  ASSERT_EQ(planner.REACH_END, search(planner, start, goal));
+  for (const auto& point : planner.getPath()) EXPECT_DOUBLE_EQ(start.z(), point.z());
+  clearance = [&](const Vector3d& p, double) {
+    return (p - Vector3d(goal.x(), goal.y(), start.z())).norm() < 1e-6 ? 0. : 10.;
+  };
+  EXPECT_EQ(planner.NO_PATH, search(planner, start, goal, true));
+  clearance = {};
+}
+
 TEST(GridAstar, fractional_diagonal_lengths) {
   Astar grid;
   Astar2D plane;

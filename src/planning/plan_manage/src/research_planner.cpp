@@ -251,7 +251,7 @@ bool brakingSweep(Motion state,double now,const Config& config,Occupancy& field,
   // hull covers each full bicycle arc, including the steering unwind
   // during braking. Keep the command delay and the standstill dwell.
   TimedSearch model(config.car,config.grid,[&](const auto& q,double a,double b) {
-    return field.remaining(q,std::max(now,a),b,C3);
+    return b<now || field.remaining(q,std::max(now,a),b,C3);
   });
   auto step=[&](double speed,double steering,double dt) {
     Motion next;
@@ -265,8 +265,15 @@ bool brakingSweep(Motion state,double now,const Config& config,Occupancy& field,
   const double command=.01;
   if(!(guard>=0) || !std::isfinite(guard))return false;
   if(guard>0) {
-    const double dt=now-state.time+guard;
+    double dt=now-state.time+guard;
     const double upper=std::min(config.car.max_vel,state.speed+dt*config.car.max_acc);
+    // Once the speed limit is reached, cruise for the remaining guard.
+    // A single ramp over the whole interval underestimates travel.
+    const double ramp=(config.car.max_vel-state.speed)/config.car.max_acc;
+    if(ramp>0 && ramp<dt) {
+      if(!step(config.car.max_vel,state.steering,ramp))return false;
+      dt-=ramp;
+    }
     if(!step(upper,state.steering,dt))return false;
   }
   if(!step(state.speed,state.steering,std::max(0.,now-state.time)+config.reaction+command))return false;
@@ -310,7 +317,7 @@ Result plan(const Job& job) {
   // Prediction and A get one fixed-time static proposal per EGVG branch.
   // Only score() changes the near-obstacle cost between the two groups.
   const int strategy=baseline?3:c.strategy;
-  const int branches=baseline?std::clamp(c.max_routes,0,int(job.routes.size())):int(job.routes.size());
+  const int branches=std::clamp(c.max_routes,0,int(job.routes.size()));
   const int count=baseline?1:c.max_windows;
   const double dt=c.grid;
   const double available=job.scene->stamp+c.bounds.horizon-begin-c.hold-dt-c.bounds.timing;

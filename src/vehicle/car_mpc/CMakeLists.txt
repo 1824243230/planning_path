@@ -54,9 +54,15 @@ catkin_install_python(PROGRAMS scripts/research_guard.py DESTINATION ${CATKIN_PA
 
 if(CATKIN_ENABLE_TESTING)
   find_package(rostest REQUIRED)
-  catkin_install_python(PROGRAMS test/test_brake_sim.py test/test_controller_exit.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
-  add_rostest(test/brake.test ARGS simulation:=true DEPENDENCIES car_mpc_nodelet)
+  catkin_install_python(PROGRAMS test/test_brake_sim.py test/test_controller_exit.py
+    test/test_legacy_vehicle.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  set(vehicle_test_nodes car_mpc_nodelet)
+  if(TARGET car_simulator_nodelet)
+    list(APPEND vehicle_test_nodes car_simulator_nodelet)
+  endif()
+  add_rostest(test/brake.test ARGS simulation:=true DEPENDENCIES ${vehicle_test_nodes})
   add_rostest(test/controller_exit.test DEPENDENCIES car_mpc_nodelet)
+  add_rostest(test/legacy_vehicle.test DEPENDENCIES ${vehicle_test_nodes})
   catkin_add_gtest(test_reference test/test_reference.cpp)
   if(TARGET test_reference)
     target_link_libraries(test_reference Eigen3::Eigen ${catkin_LIBRARIES} osqp::osqp gtest_main)

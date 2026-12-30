@@ -58,6 +58,8 @@ struct Attempt {
   double yaw;
   Path guide;
   int result;
+  bool dynamic;
+  double stamp;
 };
 
 // Both linker probes delegate to the original implementation. At search
@@ -83,7 +85,7 @@ int traceSearch(KinodynamicAstar2D* planner, Vector3d pos, Vector3d vel, Vector3
                 bool initial, bool dynamic, double stamp, bool generate) {
   drain(observed->outputs);
   Attempt attempt{initial, planner->use_node_num_, observed->replans, pos, vel,
-                  acc, yaw, planner->topo_path_, 0};
+                  acc, yaw, planner->topo_path_, 0, dynamic, stamp};
   attempt.result = realSearch(planner, pos, vel, acc, yaw, goal, goal_vel,
                               goal_yaw, initial, dynamic, stamp, generate);
   observed->searches.push_back(attempt);
@@ -110,6 +112,7 @@ class Legacy : public testing::Test {
   KinoReplanFSM fsm;
 
   virtual bool useSpline() const { return true; }
+  virtual bool usePrediction() const { return false; }
   auto& manager() { return *fsm.planner_manager_; }
   auto& map() { return *manager().edt_environment_->sdf_map_; }
   auto& topo() { return *manager().topo_prm_; }
@@ -118,6 +121,8 @@ class Legacy : public testing::Test {
     nh.setCallbackQueue(&inputs);
     nh.setParam("fsm/B_Spline_LocalPlanner", useSpline());
     nh.setParam("search_2D/B_Spline_LocalPlanner", useSpline());
+    nh.setParam("manager/dynamic_environment", int(usePrediction()));
+    nh.setParam("prediction/obj_num", 1);
     fsm.init(nh);
     manager().local_data_.duration_ = 0.0;
     // Use one deterministic timer tick per step. The original subscribers,
@@ -223,6 +228,73 @@ class LegacyCMU : public Legacy {
   bool useSpline() const override { return false; }
 };
 
+class LegacyDynamic : public Legacy {
+  bool usePrediction() const override { return true; }
+};
+
+TEST_F(LegacyDynamic, transient_obstacle_before_departure_does_not_replace_goal) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  auto& predictor = *manager().obj_predictor_;
+  predictor.predict_timer_.stop();
+  auto& box = predictor.getPredictionTraj()->front();
+  box.polys.resize(3, Eigen::Matrix<double, 6, 1>::Zero());
+  predictor.getObjScale()->front() = Vector3d(.4, .4, 4.);
+  const auto goal = fsm.end_pt_;
+  const auto now = (ros::Time::now() - fast_planner::ObjHistory::global_start_time_).toSec();
+  box.polys[0](0) = goal.x();
+  box.polys[1](0) = goal.y() - now;
+  box.polys[1](1) = 1.;
+  runTimer(fsm.safety_timer_);
+  ASSERT_EQ(goal, fsm.end_pt_);
+  tick();
+  EXPECT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  ASSERT_FALSE(events.searches.empty());
+  EXPECT_EQ(KinodynamicAstar2D::REACH_END, events.searches.back().result);
+}
+
+TEST_F(LegacyDynamic, predictor_clock_applies_to_both_attempts_and_monitoring) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  auto& predictor = *manager().obj_predictor_;
+  predictor.predict_timer_.stop();
+  auto& box = predictor.getPredictionTraj()->front();
+  box.polys.resize(3, Eigen::Matrix<double, 6, 1>::Zero());
+  predictor.getObjScale()->front() = Vector3d(.4, .4, 4.);
+  // The predicted box is on the start pose. The safety callback has
+  // never run, so the manager itself must already share the predictor.
+  box.polys[0](0) = .05;
+  box.polys[1](0) = .05;
+  tick();
+  ASSERT_EQ(2u, events.searches.size());
+  EXPECT_TRUE(events.trajectories.empty());
+  const auto origin = fast_planner::ObjHistory::global_start_time_;
+  for (const auto& attempt : events.searches) {
+    EXPECT_TRUE(attempt.dynamic);
+    EXPECT_DOUBLE_EQ((manager().local_data_.start_time_ - origin).toSec(), attempt.stamp);
+    EXPECT_EQ(KinodynamicAstar2D::NO_PATH, attempt.result);
+  }
+  // At the next attempt it is far away, but at prediction time zero
+  // it would still occupy the start.
+  box.polys[1](1) = 1.;
+  tick();
+  ASSERT_EQ(1u, events.trajectories.size());
+  ASSERT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  executing();
+  auto& info = manager().local_data_;
+  const double end = (info.start_time_ - origin).toSec() + info.duration_;
+  box.polys[0](0) = 5.05;
+  box.polys[1](0) = .05 - end;
+  runTimer(fsm.safety_timer_);
+  EXPECT_EQ(KinoReplanFSM::REPLAN_TRAJ, fsm.exec_state_);
+  EXPECT_GT((fsm.end_pt_.head<2>() - Eigen::Vector2d(5.05, .05)).norm(), .4);
+  // On the synthetic trajectory x = .05 + t, the box crosses at t = 2.
+  box.polys[0](0) = 2.05;
+  box.polys[1](0) += 6.;
+  double distance = 0.;
+  EXPECT_FALSE(manager().checkTrajCollision(distance));
+  EXPECT_GT(distance, 1.);
+  EXPECT_LT(distance, 2.);
+}
+
 TEST_F(Legacy, grid_reinitialization_drops_old_paths_and_reuses_nodes) {
   auto& grid=*topo().astar2D_path_finder_;
   const Vector3d start(.05,.05,0.), goal(1.05,.05,0.);
@@ -265,18 +337,72 @@ TEST_F(Legacy, legacy_best) {
 }
 
 TEST_F(Legacy, legacy_empty) {
-  Path sparse;
+  Path sparse{Vector3d::Zero()};
   EXPECT_TRUE(topo().findGuidePath(Vector3d::Zero(), sparse).empty());
+  ASSERT_TRUE(sparse.empty());
+  const Path back{{0, 0, 0}, {-1, 0, 0}};
+  topo().path_container_back_.emplace_back(back, 1.);
+  EXPECT_TRUE(topo().findGuidePath(Vector3d::Zero(), sparse).empty());
+  topo().path_container_front_.emplace_back(Path{Vector3d::Zero()}, 0.);
+  topo().path_container_front_.emplace_back(Path(2, Vector3d::Zero()), 0.);
+  EXPECT_TRUE(topo().findGuidePath(Vector3d::Zero(), sparse).empty());
+  EXPECT_TRUE(sparse.empty());
   drain(events.outputs);
   EXPECT_TRUE(events.guides.empty());
+}
+
+TEST_F(Legacy, degenerate_candidates_cannot_displace_a_valid_guide) {
+  const Vector3d start(.05, .05, 0), end(2.05, .05, 0);
+  topo().path_container_front_.emplace_back(Path{start}, 0.);
+  topo().path_container_back_.emplace_back(Path{start, start}, 0.);
+  topo().checkPathContainerObstacle();
+  ASSERT_FALSE(topo().path_container_front_.front().safty);
+  ASSERT_FALSE(topo().path_container_back_.front().safty);
+  topo().path_container_front_.emplace_back(Path{start, start, end}, 2.);
+  topo().start_change_ = {start};
+  topo().preprocess();
+  Path sparse;
+  ASSERT_FALSE(topo().findGuidePath(Vector3d::Zero(), sparse).empty());
+  EXPECT_TRUE(start.isApprox(sparse.front(), 1e-12));
+  EXPECT_TRUE(end.isApprox(sparse.back(), 1e-12));
+}
+
+TEST_F(Legacy, already_at_goal_requires_no_zero_duration_spline) {
+  sendOdometry(5.05, .05, 0., 0., 0.);
+  sendGoal();
+  tick();
+  tick();
+  tick();
+  EXPECT_EQ(KinoReplanFSM::WAIT_TARGET, fsm.exec_state_);
+  EXPECT_FALSE(fsm.have_target_);
+  EXPECT_TRUE(events.trajectories.empty());
+}
+
+TEST_F(Legacy, invalid_waypoint_preserves_target) {
+  sendGoal();
+  const Vector3d target = fsm.end_pt_;
+  nav_msgs::Path rejected;
+  rejected.poses.resize(1);
+  rejected.poses[0].pose.orientation.w = 1.;
+  for (double z : {-0.11, std::numeric_limits<double>::quiet_NaN()}) {
+    rejected.poses[0].pose.position.z = z;
+    waypoint.publish(rejected);
+    drain(inputs);
+    ASSERT_EQ(target, fsm.end_pt_);
+  }
+  waypoint.publish(nav_msgs::Path());
+  drain(inputs);
+  EXPECT_EQ(target, fsm.end_pt_);
+  EXPECT_TRUE(fsm.have_target_);
 }
 
 TEST_F(Legacy, legacy_cache) {
   fillDistance(0.1);  // Stop in search so no successful trajectory can mask reuse.
   Path history;
+  Vector3d target(4, 0, 0);
   auto attempt = [&] {
     return manager().kinodynamicReplan({0, 0, 0}, {0.5, 0, 0}, Vector3d::Zero(),
-        {4, 0, 0}, Vector3d::Zero(), Vector3d::Zero(), Vector3d::Zero(), history);
+        target, Vector3d::Zero(), Vector3d::Zero(), Vector3d::Zero(), history);
   };
   const Path prior{{0, 0, 0}, {2, 1, 0}, {4, 0, 0}};
   manager().plan_data_.topo_guide_path_ = prior;
@@ -289,6 +415,15 @@ TEST_F(Legacy, legacy_cache) {
   ASSERT_FALSE(attempt());
   ASSERT_FALSE(events.searches.empty());
   EXPECT_EQ(prior, events.searches.front().guide);
+  manager().plan_data_.topo_guide_path_ = prior;
+  sendGoal();
+  EXPECT_TRUE(manager().plan_data_.topo_guide_path_.empty());
+  EXPECT_TRUE(manager().kino_path_finder_->topo_path_.empty());
+  events.searches.clear();
+  target = fsm.end_pt_;
+  ASSERT_FALSE(attempt());
+  ASSERT_FALSE(events.searches.empty());
+  EXPECT_TRUE(events.searches.front().guide.empty());
   drain(events.outputs);
   EXPECT_TRUE(events.guides.empty());
 }
@@ -391,6 +526,35 @@ TEST_F(Legacy, kino_horizon_keeps_initial_acceleration_and_terminal_velocity) {
   EXPECT_NEAR(derivatives[2].x(), .3, 1e-9);
   EXPECT_NEAR(derivatives[1].x(), (samples.back().x()-samples[samples.size()-2].x())/dt, dt);
   EXPECT_GT(derivatives[1].norm(), .3);
+}
+
+TEST_F(Legacy, expired_horizon_keeps_the_goal_until_a_final_trajectory) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  auto& planner = *manager().kino_path_finder_;
+  auto& info = manager().local_data_;
+  planner.horizon_ = 1.;
+  planner.shot_distance_ = .2;
+  fsm.end_yaw_.x() = .9;
+  tick();
+  ASSERT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  ASSERT_EQ(KinodynamicAstar2D::REACH_HORIZON, events.searches.back().result);
+  const auto tangent = info.velocity_traj_.evaluateDeBoorT(info.duration_);
+  ASSERT_GT(tangent.head<2>().norm(), .1);
+  EXPECT_NEAR(std::atan2(tangent.y(), tangent.x()), info.yaw_traj_.evaluateDeBoorT(info.duration_)[0], 1e-6);
+  info.start_time_ = ros::Time::now() - ros::Duration(info.duration_ + .1);
+  tick();
+  ASSERT_TRUE(fsm.have_target_);
+  ASSERT_EQ(KinoReplanFSM::GEN_NEW_TRAJ, fsm.exec_state_);
+  planner.horizon_ = 7.;
+  planner.shot_distance_ = 6.;
+  fsm.end_yaw_.setZero();
+  tick();
+  ASSERT_EQ(KinoReplanFSM::EXEC_TRAJ, fsm.exec_state_);
+  ASSERT_EQ(KinodynamicAstar2D::REACH_END, events.searches.back().result);
+  info.start_time_ = ros::Time::now() - ros::Duration(info.duration_ + .1);
+  tick();
+  EXPECT_FALSE(fsm.have_target_);
+  EXPECT_EQ(KinoReplanFSM::WAIT_TARGET, fsm.exec_state_);
 }
 
 // Exercise the same map, initialization and search entry point as the FSM.
@@ -560,6 +724,28 @@ TEST_F(Legacy, kino_reverse_keeps_signed_velocities) {
   for (size_t i=1; i<path.size(); ++i) EXPECT_LE(path[i].x(), path[i-1].x());
 }
 
+TEST_F(Legacy, kino_slow_reversal_requires_a_stopped_node) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.reverse_enable_ = true;
+  KinodynamicAstar2D::State start;
+  start << .05, .05, 0., 1e-5, 0., 0.;
+  EXPECT_TRUE(planner.feasible({start, -5e-5, 0., .2}, 0.));
+  EXPECT_FALSE(planner.feasible({start, -1e-4, 0., .2}, 0.));
+}
+
+TEST_F(Legacy, kino_full_pool_still_checks_queued_connections) {
+  auto& planner = *manager().kino_path_finder_;
+  planner.allocate_num_ = 3;
+  planner.acc_discrete_num_ = 1;
+  planner.lambda_heu_ = 0.;
+  planner.shot_distance_ = .78;
+  // The .2 s successor is popped first. Only the .4 s successor is close
+  // enough to connect, and both have already been allocated.
+  EXPECT_EQ(planner.REACH_END, planner.search({.05, .05, 0}, Vector3d::Zero(), Vector3d::Zero(),
+                                            0., {.90, .05, 0}, Vector3d::Zero(), 0., false));
+  EXPECT_EQ(3, planner.use_node_num_);
+}
+
 TEST_F(Legacy, kino_crossing_obstacle_changes_arrival_time) {
   auto& planner = *manager().kino_path_finder_;
   auto prediction = std::make_shared<std::vector<fast_planner::PolynomialPrediction>>(1);
@@ -644,6 +830,8 @@ TEST_F(Legacy, legacy_retry) {
 TEST_F(Legacy, legacy_goal) {
   ASSERT_NO_FATAL_FAILURE(enterGeneration());
   executing();
+  const double height = fsm.end_pt_.z();
+  manager().plan_data_.topo_guide_path_ = {fsm.start_pt_, fsm.end_pt_};
   fillDistance(0.35);
   setDistance(5.05, 0.05, 0.2);
   setDistance(5.55, 0.05, 0.4);
@@ -652,7 +840,18 @@ TEST_F(Legacy, legacy_goal) {
   EXPECT_EQ(KinoReplanFSM::REPLAN_TRAJ, fsm.exec_state_);
   EXPECT_NEAR(7.05, fsm.end_pt_.x(), 1e-8);
   EXPECT_NEAR(0.05, fsm.end_pt_.y(), 1e-8);
+  EXPECT_DOUBLE_EQ(height, fsm.end_pt_.z());
+  EXPECT_TRUE(manager().plan_data_.topo_guide_path_.empty());
   EXPECT_TRUE(fsm.have_target_);
+}
+
+TEST_F(Legacy, blocked_goal_before_first_plan_has_no_trajectory_to_sample) {
+  ASSERT_NO_FATAL_FAILURE(enterGeneration());
+  fillDistance(.1);
+  runTimer(fsm.safety_timer_);
+  EXPECT_EQ(KinoReplanFSM::GEN_NEW_TRAJ, fsm.exec_state_);
+  EXPECT_TRUE(fsm.have_target_);
+  EXPECT_EQ(0, events.replans);
 }
 
 TEST_F(Legacy, legacy_ahead) {

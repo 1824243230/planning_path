@@ -148,11 +148,11 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
 
           /* ---------- compute cost ---------- */
           double tmp_g_score, tmp_f_score;
-          tmp_g_score = d_pos.squaredNorm() + cur_node->g_score;
+          tmp_g_score = cur_node->g_score + d_pos.norm();
           tmp_f_score = tmp_g_score + lambda_heu_ * getEuclHeu(pro_pos, end_pt);
 
           if (pro_node == NULL) {
-            if (size_t(use_node_num_) >= path_node_pool_.size()) return NO_PATH;
+            if (size_t(use_node_num_) >= path_node_pool_.size()) continue;
             pro_node = &path_node_pool_[use_node_num_];
             pro_node->index = pro_id;
             pro_node->position = pro_pos;

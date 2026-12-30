@@ -110,7 +110,8 @@ bool VoronoiLayer::update_by_occupancy_map(const std::vector<char>& occupancy_ma
 {
   boost::unique_lock<boost::mutex> lock(mutex_);
   // std::cout << "map_size_x: " << map_size_x << ", map_size_y: " << map_size_y << std::endl;
-  if (last_size_x_ != map_size_x || last_size_y_ != map_size_y)
+  const bool resized = last_size_x_ != map_size_x || last_size_y_ != map_size_y;
+  if (resized)
   {
     voronoi_.initializeEmpty(map_size_x, map_size_y);
     for (unsigned int i = 0; i < map_size_x; ++i) {
@@ -142,7 +143,8 @@ bool VoronoiLayer::update_by_occupancy_map(const std::vector<char>& occupancy_ma
       }
     }
   }
-  if (new_free_cells.empty() && new_occupied_cells.empty())
+  // A new map also has new occupied boundaries, even if its interior is empty.
+  if (!resized && new_free_cells.empty() && new_occupied_cells.empty())
   {
     publishGVG(gvg_->getGraphs());
     publishVoronoiGrid();
@@ -201,7 +203,8 @@ void VoronoiLayer::costmapCB(const nav_msgs::OccupancyGrid::ConstPtr& map_msg)
   unsigned int size_x = map_msg->info.width;
   unsigned int size_y = map_msg->info.height;
 
-  if (last_size_x_ != size_x || last_size_y_ != size_y)
+  const bool resized = last_size_x_ != size_x || last_size_y_ != size_y;
+  if (resized)
   {
     voronoi_.initializeEmpty(size_x, size_y);
     for (unsigned int i = 0; i < size_x; ++i) {
@@ -235,7 +238,7 @@ void VoronoiLayer::costmapCB(const nav_msgs::OccupancyGrid::ConstPtr& map_msg)
       }
     }
   }
-  if (new_free_cells.empty() && new_occupied_cells.empty())
+  if (!resized && new_free_cells.empty() && new_occupied_cells.empty())
   {
     publishGVG(gvg_->getGraphs());
     publishVoronoiGrid();
@@ -578,10 +581,9 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
 {
   voro_paths_raw_world_.clear();
   voro_paths_shortcut_.clear();
-  if (deadline) {
-    if (expired(deadline) || !start.allFinite() || !goal.allFinite() ||
-        !last_size_x_ || !last_size_y_) return false;
-  } else {
+  if (expired(deadline) || !start.allFinite() || !goal.allFinite() ||
+      !last_size_x_ || !last_size_y_) return false;
+  if (!deadline) {
     std::cout << "------------------- Voro Plan Start -------------------" << std::endl;
     if ((goal - goal_last_).norm() > 5.0) {
       last_best_path_.clear();
@@ -628,7 +630,7 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
   goal_pt.x() = goal_coord.x();
   goal_pt.y() = goal_coord.y();
 
-  if (deadline && (!isInMap(start_pt) || !isInMap(goal_pt))) return false;
+  if (!isInMap(start_pt) || !isInMap(goal_pt)) return false;
   DynaVoro::SimpleTimer timer;
   #ifdef SavePathData
   float start_esdf = voronoi_.getDistanceNoBoundCheck(start_coord.x(), start_coord.y());
@@ -671,12 +673,7 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
   //   return true;
   // }
 
-    vector<IntPoint> strong_nodes;
-    gvg_->getStrongNodes(strong_nodes, deadline);
-    if (expired(deadline)) return false;
-    // ROS_WARN_STREAM("There are " << gvg_->getGraphsSize() << " GVG graphs. Strong nodes: " << strong_nodes.size());
-    KdNeighborNum = std::min(KdNeighborNum, static_cast<int>(strong_nodes.size()));
-  if (lineVisib(start_pt, goal_pt, (clearance_low_ - 0.05) / resolution_, colli_pt) || KdNeighborNum == 0) {
+  if (lineVisib(start_pt, goal_pt, (clearance_low_ - 0.05) / resolution_, colli_pt)) {
     if (!deadline) {
       publishPath({});
       publishPath2({start_pt, goal_pt});
@@ -700,6 +697,11 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
     voro_paths_shortcut_.emplace_back(voro_path_shortcut);
     return true;
   }
+
+  vector<IntPoint> strong_nodes;
+  gvg_->getStrongNodes(strong_nodes, deadline);
+  if (expired(deadline) || strong_nodes.empty()) return false;
+  KdNeighborNum = std::min(KdNeighborNum, static_cast<int>(strong_nodes.size()));
 
   // 先判断起点和终点是否在图中，如果不在，则将其初始化为GraphNode
   // 找到离它num个最近的节点，然后从当前位置raycast到每个节点，如果路径无碰撞，则将最近节点作为其neibor，并修改原graph的结构
@@ -748,7 +750,7 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
   {
     if (!deadline) ROS_ERROR_STREAM("The end node is not connected to any grpgh, can not find path");
   }
-  if (end_graph_id != start_graph_id || expired(deadline))
+  if (start_graph_id < 0 || end_graph_id != start_graph_id || expired(deadline))
   {
     if (!deadline) ROS_ERROR_STREAM("The start and end nodes are connected to different grpgh, can not find path");
     if (!deadline) gvg_updated_ = false;
@@ -796,7 +798,7 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
       
       timer.reset();
       vector<Eigen::Vector2d> short_path = shortcutPath(path_nodes, 0, 2, deadline);
-      if (deadline && (expired(deadline) || short_path.size() < 2)) break;
+      if (expired(deadline) || short_path.size() < 2) break;
       t_shortcut += timer.print("Plan Short Path Shortcut");
       #ifdef SavePathData
       if (!deadline) {
@@ -884,6 +886,7 @@ bool VoronoiLayer::planImpl(Eigen::Vector3d start, Eigen::Vector3d goal, double 
       break;
     }
   }
+  gvg_planner_->reset();
   #ifdef SavePathData
   if (!deadline) {
     path_data_.iter_num ++;

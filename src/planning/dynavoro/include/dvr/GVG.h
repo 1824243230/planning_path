@@ -206,19 +206,13 @@ struct GraphNode {
     enum NODE_STATE { IN_CLOSE_SET_GVG = 0, IN_OPEN_SET_GVG = 1, NOT_EXPAND_GVG = 2 };
     double g_score = 0.0, f_score = 0.0;                   // 用于A*算法
     GraphNode::WeakPtr parent;
+    size_t parent_edge = 0;  // Index in the parent's adjacency list, including parallel edges.
     char node_state; 
     GraphNode() : parent(), node_state(NOT_EXPAND_GVG) {} 
 };
 
 
 
-
-class NodeComparator0 {
-public:
-    bool operator()(GraphNode::Ptr node1, GraphNode::Ptr node2) {
-    return node1->f_score > node2->f_score;
-    }
-};
 
 class NodeHashTable0 {
 public:
@@ -271,12 +265,13 @@ public:
             }
         }
         graphs_.clear();
-        if (grid_types_.size() != voronoi.getSizeX() * voronoi.getSizeY()) {
-            grid_types_.resize(voronoi.getSizeX() * voronoi.getSizeY(), GRID_TYPE::None);
-            grid_adjs_. resize(voronoi.getSizeX() * voronoi.getSizeY(), (uint8_t)0);
-            voronoi_new.resize(voronoi.getSizeX() * voronoi.getSizeY(), false);
+        if (sizeX_ != voronoi.getSizeX() || sizeY_ != voronoi.getSizeY()) {
             sizeX_ = voronoi.getSizeX();
             sizeY_ = voronoi.getSizeY();
+            const size_t cells = static_cast<size_t>(sizeX_) * sizeY_;
+            grid_types_.assign(cells, GRID_TYPE::None);
+            grid_adjs_.assign(cells, 0);
+            voronoi_new.assign(cells, false);
             std::cout << "[GVG] Init!" << std::endl;
         }
         // std::fill(grid_types_.begin(), grid_types_.end(), GRID_TYPE::None);
@@ -1512,7 +1507,7 @@ private:
     std::vector<IntPoint> truncated_points_;       // 被cle_thr_sq_high_截断的点
     std::vector<IntPoint> completeCoonction_points_;
     std::vector<bool> voronoi_new;          //在gvg里面单独弄一个紧凑维诺图
-    int sizeX_, sizeY_;  // 网格大小
+    int sizeX_ = 0, sizeY_ = 0;  // 网格大小
     float cle_thr_sq_low_;          // 单位是网格数，平方，小于这个数的被维诺点不被考虑
     float cle_thr_sq_high_, cle_thr_sq_high2_;   // dis大于这个数的维诺点不被考虑，用来构建更加紧凑的维诺图结构
     bool use_EGVG_ = true;
@@ -1569,14 +1564,24 @@ struct GridNodeCmp {
 
 class Planner
 {
-public:
-    Planner() {}
-    ~Planner() {
-        for(int i = 0; i < allocate_num_; ++i)
-        {
-            path_node_pool_[i].reset();
-        }
+    // Keep heap keys immutable. An improved route queues a new entry and
+    // the old entry becomes stale, even if its node is still in OPEN.
+    struct OpenEntry {
+        GraphNode::Ptr node;
+        double g, f;
+        explicit OpenEntry(const GraphNode::Ptr& n) : node(n), g(n->g_score), f(n->f_score) {}
+        bool operator<(const OpenEntry& other) const { return f > other.f; }
+    };
+
+    GraphNode::Ptr popOpenNode() {
+        const auto entry = open_set_.top();
+        open_set_.pop();
+        if (entry.node->node_state != GraphNode::IN_OPEN_SET_GVG || entry.g != entry.node->g_score)
+            return nullptr;
+        return entry.node;
     }
+
+public:
     void init(std::shared_ptr<GVG> gvg)
     {
         gvg_ = gvg;
@@ -1589,19 +1594,19 @@ public:
         iter_num_ = 0;
     }
     void reset() {
-        expanded_nodes_.clear();
-        path_nodes_.clear();
-      
-        std::priority_queue<GraphNode::Ptr, std::vector<GraphNode::Ptr>, NodeComparator0> empty_queue;
-        open_set_.swap(empty_queue);
-      
-        for (int i = 0; i < use_node_num_; ++i) {
-          GraphNode::Ptr node = path_node_pool_[i];
+        // Graph searches borrow actual EGVG nodes. Only grid searches use
+        // the pool. Reset both via the nodes touched by the last search.
+        for (const auto& item : expanded_nodes_.data_2d_) {
+          const auto& node = item.second;
           node->parent.reset();
+          node->parent_edge = 0;
           node->node_state = gvg::GraphNode::NOT_EXPAND_GVG;
           node->g_score = 0.0;
           node->f_score = 0.0;
         }
+        expanded_nodes_.clear();
+        path_nodes_.clear();
+        open_set_ = {};
         use_node_num_ = 0;
         iter_num_ = 0;
     }
@@ -1620,14 +1625,15 @@ public:
         current_node->f_score = lambda_heu_ * getDiagHeu(current_node->pos, goal_node->pos);
         current_node->node_state = GraphNode::IN_OPEN_SET_GVG;
       
-        open_set_.push(current_node);
+        open_set_.emplace(current_node);
         expanded_nodes_.insert(current_node->pos, current_node);
         GraphNode::Ptr terminate_node = nullptr;
         GraphNode::Ptr neighbor_node = nullptr;
         // 3. A*搜索
         while (!open_set_.empty()) {
             if (expired(deadline)) return false;
-            current_node = open_set_.top();
+            current_node = popOpenNode();
+            if (!current_node) continue;
             // std::cout << "iter_num_: " << iter_num_ << ", current node: " 
             //           << current_node->pos.x << ", " << current_node->pos.y << std::endl;
             if (current_node->pos == goal_node->pos) {
@@ -1663,7 +1669,6 @@ public:
 
                 return 1;
             }
-            open_set_.pop();
             current_node->node_state = GraphNode::IN_CLOSE_SET_GVG;   
             iter_num_++;         
 
@@ -1691,32 +1696,14 @@ public:
 
                 double tentative_g_score = current_node->g_score + current_node->neighbor_paths[i].path_length + 1.0; // 假设网格的距离为 1
                 double tentative_f_score = tentative_g_score + lambda_heu_ * getEuclHeu(neighborPoint, goal_node->pos);
-                if(!expanded_node)
-                {
-                    // path_node_pool_[use_node_num_++] = neighbor_node;
-                    neighbor_node->g_score = tentative_g_score;
-                    neighbor_node->f_score = tentative_f_score;
-                    neighbor_node->parent = current_node;
-                    neighbor_node->node_state = GraphNode::IN_OPEN_SET_GVG;
-                    open_set_.push(neighbor_node);
-                    expanded_nodes_.insert(neighborPoint, neighbor_node);
-                    if (use_node_num_ == allocate_num_) {
-                        if (!deadline) std::cout << "A star on GVG run out of memory." << std::endl;
-                        return 0;
-                    }                    
-                }else if(neighbor_node->node_state == GraphNode::IN_OPEN_SET_GVG)
-                {
-                    if(tentative_g_score < neighbor_node->g_score)
-                    {
-                        neighbor_node->f_score = tentative_f_score;
-                        neighbor_node->g_score = tentative_g_score;
-                        neighbor_node->parent = current_node;
-                    }
-                }
-                else
-                {
-                    if (!deadline) std::cout << "A star on GVG error type in searching: " << neighbor_node->node_state << std::endl;
-                }
+                if (expanded_node && tentative_g_score >= expanded_node->g_score) continue;
+                neighbor_node->g_score = tentative_g_score;
+                neighbor_node->f_score = tentative_f_score;
+                neighbor_node->parent = current_node;
+                neighbor_node->parent_edge = i;
+                neighbor_node->node_state = GraphNode::IN_OPEN_SET_GVG;
+                open_set_.emplace(neighbor_node);
+                if (!expanded_node) expanded_nodes_.insert(neighborPoint, neighbor_node);
             }
         }
         // std::cout << "open set empty, no path!" << std::endl;
@@ -1750,17 +1737,9 @@ public:
         for (int i = 1; i < path_nodes_.size(); ++i) {
             GraphNode::Ptr prev = path_nodes_[i - 1];
             GraphNode::Ptr curr = path_nodes_[i];
-            int neighbor_idx = -1;
-            for (size_t j = 0; j < prev->neighbors.size(); ++j) {
-                if (prev->neighbors[j].lock() == curr) {
-                    neighbor_idx = j;
-                    break;
-                }
-            }
-            if (neighbor_idx == -1) {
-                // 没找到，说明图结构有问题
-                continue;
-            }
+            const size_t neighbor_idx = curr->parent_edge;
+            if (neighbor_idx >= prev->neighbors.size() || prev->neighbors[neighbor_idx].lock() != curr)
+                return {};
             const auto& sub_path = prev->neighbor_paths[neighbor_idx].path;
             path.insert(path.end(), sub_path.begin(), sub_path.end());
     
@@ -1827,7 +1806,7 @@ public:
         start_node->f_score = getDiagHeu(pt1, pt2);
         start_node->parent.reset();
         start_node->node_state = GraphNode::IN_OPEN_SET_GVG;
-        open_set_.push(start_node);
+        open_set_.emplace(start_node);
         expanded_nodes_.insert(pt1, start_node);
 
         // 四邻域
@@ -1835,8 +1814,8 @@ public:
         const int dy[4] = {0, 0, 1, -1};
 
         while (!open_set_.empty()) {
-            GraphNode::Ptr cur = open_set_.top();
-            open_set_.pop();
+            GraphNode::Ptr cur = popOpenNode();
+            if (!cur) continue;
 
             iter_num_++;
 
@@ -1875,7 +1854,7 @@ public:
                     new_node->f_score = f_new;
                     new_node->parent = cur;
                     new_node->node_state = GraphNode::IN_OPEN_SET_GVG;
-                    open_set_.push(new_node);
+                    open_set_.emplace(new_node);
                     expanded_nodes_.insert(nb, new_node);
                     if (use_node_num_ == allocate_num_) {
                         std::cout << "A star on GVG run out of memory." << std::endl;
@@ -1885,6 +1864,7 @@ public:
                     nb_node->g_score = g_new;
                     nb_node->f_score = f_new;
                     nb_node->parent = cur;
+                    open_set_.emplace(nb_node);
                 }
             }
         }
@@ -2097,9 +2077,9 @@ public:
 private:
     // 和A*规划相关的
     std::vector<GraphNode::Ptr> path_node_pool_;
-    int use_node_num_, iter_num_;
+    int use_node_num_ = 0, iter_num_ = 0;
     NodeHashTable0 expanded_nodes_;
-    std::priority_queue<GraphNode::Ptr, std::vector<GraphNode::Ptr>, NodeComparator0> open_set_;
+    std::priority_queue<OpenEntry> open_set_;
     std::vector<GraphNode::Ptr> path_nodes_;
     double lambda_heu_ = 1.0;
     int allocate_num_ = 10000;

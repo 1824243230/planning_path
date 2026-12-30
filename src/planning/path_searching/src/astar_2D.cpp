@@ -6,9 +6,7 @@ using namespace Eigen;
 
 namespace fast_planner {
 
-// TODO: 把 z 限制住
-// 当前虽然类名为 Astar2D，很多数据结构依然使用 Vector3d。
-// 后面的邻居扩展中 dz 固定为 0，因此实际上进行的是二维搜索。
+// 与三维地图共用 Vector3d。整条路径保持起点高度，栅格索引只区分 x、y。
 
 
 /**
@@ -52,6 +50,7 @@ int Astar2D::search(
   margin_ = margin;
   // 起终点相邻时可能直接成功，不能跳过端点的净距检查。
   auto clear = [&](Vector3d p, double time) {
+    p.z() = start_pt.z();  // Predicted boxes are 3-D even when the map is planar.
     return edt_environment_->evaluateCoarseEDT(p, dynamic ? time : -1., true) > margin_;
   };
   if (!clear(start_pt, time_start) || (!dynamic && !clear(end_pt, 0.))) return NO_PATH;
@@ -176,19 +175,10 @@ int Astar2D::search(
      * 3.2 判断是否已经到达终点
      * -------------------------------------------------------- */
 
-    /**
-     * 并不是要求当前栅格与终点栅格完全相同，
-     * 而是允许三个索引方向误差 <= 1。
-     *
-     * 对于当前二维搜索：
-     *
-     * x、y 必须到达目标附近一个栅格以内；
-     * z 同样进行了判断。
-     */
-    bool reach_end =
+    // 二维搜索在起点所在的平面内进行，终止容差为一个栅格。
+    const bool reach_end =
         abs(cur_node->index(0) - end_index(0)) <= 1 &&
-        abs(cur_node->index(1) - end_index(1)) <= 1 &&
-        abs(cur_node->index(2) - end_index(2)) <= 1;
+        abs(cur_node->index(1) - end_index(1)) <= 1;
 
 
     // 如果已经到达终点附近
@@ -327,11 +317,6 @@ int Astar2D::search(
            * 4.1 判断邻居是否在地图范围内
            * -------------------------------------------------- */
 
-          /**
-           * 当前只判断 x、y。
-           *
-           * z 判断已经被注释掉。
-           */
           if (!inside(pro_pos)) continue;
 
 
@@ -400,26 +385,8 @@ int Astar2D::search(
           double tmp_f_score;
 
 
-          /**
-           * g_score：
-           *
-           *     当前已经走过的实际代价
-           *
-           * 当前代码使用的是：
-           *
-           *     d_pos.squaredNorm()
-           *
-           * 即：
-           *
-           *     dx² + dy² + dz²
-           *
-           * 注意：
-           *
-           * 这里不是 d_pos.norm()。
-           */
-          tmp_g_score =
-              d_pos.squaredNorm() +
-              cur_node->g_score;
+          // g 和八邻域启发式都以米为单位，权重不随栅格分辨率改变。
+          tmp_g_score = cur_node->g_score + d_pos.norm();
 
 
           /**
@@ -448,7 +415,7 @@ int Astar2D::search(
              * 从预先申请的节点池中
              * 取一个还没有使用的 Node。
              */
-            if (size_t(use_node_num_) >= path_node_pool_.size()) return NO_PATH;
+            if (size_t(use_node_num_) >= path_node_pool_.size()) continue;
             pro_node = &path_node_pool_[use_node_num_];
 
 
@@ -1050,14 +1017,8 @@ Astar2D::posToIndex(
    *
    * 所以代码写成乘法。
    */
-  Vector3i idx =
-      ((pt - origin_) *
-       inv_resolution_)
-          .array()
-          .floor()
-          .cast<int>();
-
-
+  Vector3i idx = Vector3i::Zero();
+  idx.head<2>() = ((pt - origin_).head<2>() * inv_resolution_).array().floor().cast<int>();
   return idx;
 }
 

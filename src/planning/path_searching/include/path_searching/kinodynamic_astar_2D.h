@@ -34,6 +34,7 @@ class KinodynamicAstar2D {
   void setGuidePath(const std::vector<Eigen::Vector3d>& path) { topo_path_ = path; }
   std::vector<Eigen::Vector4d> getSearchTree();
   double getSteerRadius() const { return steering_radius_; }
+  double obstacleClearance() const { return obs_dis_; }
   using Ptr = std::shared_ptr<KinodynamicAstar2D>;
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 

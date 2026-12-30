@@ -67,6 +67,9 @@ public:
   void setGlobalWaypoints(vector<Eigen::Vector3d>& waypoints);//topo用
 
   bool checkTrajCollision(double& distance);
+  double predictionTime(const ros::Time& stamp) const {
+    return pp_.dynamic_ ? std::max(0., (stamp - ObjHistory::global_start_time_).toSec()) : -1.;
+  }
 
   LocalTrajData local_data_;   //存放的是最近一次规划的结果，位置和yaw角的0阶导、1阶导、2阶导都用B样条曲线表示
   GlobalTrajData global_data_; //给topo用的
@@ -81,7 +84,10 @@ public:
   }
   void resetTopoPathContainer()
   {
-    topo_prm_->resetPathContainer();
+    if (topo_prm_) topo_prm_->resetPathContainer();
+    plan_data_.topo_guide_path_.clear();
+    last_guide_.clear();
+    if (kino_path_finder_) kino_path_finder_->setGuidePath({});
   }
   void topoUpdate(std::vector<Eigen::Vector3d>& start_change);
   
@@ -93,6 +99,8 @@ private:
   // unique_ptr<KinodynamicAstar> kino_path_finder_;
   unique_ptr<KinodynamicAstar2D> kino_path_finder_;
   unique_ptr<TopologyPRM> topo_prm_;
+  vector<Eigen::Vector3d> last_guide_;
+  bool hasTrajectoryClearance(Eigen::Vector3d point, double elapsed, double clearance) const;
   
   //每一条轨迹是一个B样条曲线，对应一个优化器。如果是topo的话，会生成很多个轨迹，所以需要多个优化器
   vector<BsplineOptimizer::Ptr> bspline_optimizers_;

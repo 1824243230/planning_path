@@ -53,6 +53,18 @@ TEST(SolverRecovery, legacy_failure_brakes_from_measurement_on_first_and_later_s
   }
 }
 
+TEST(SolverRecovery, legacy_stationary_reference_has_finite_linearization) {
+  CarMpc mpc{CarMpc::Settings{.5,.03,.1,30,3.,2.,1.5,45.,2.5,false,false}};
+  NonUniformBspline pos(Eigen::MatrixXd::Zero(8,3),3,.5);
+  NonUniformBspline yaw(Eigen::MatrixXd::Zero(8,1),3,.5);
+  auto v = pos.getDerivative();
+  mpc.setBsplineTraj({pos,v,v.getDerivative(),yaw,yaw.getDerivative()});
+  VectorU command;
+  ASSERT_EQ(OSQP_SOLVED, mpc.solveLegacy(VectorX::Zero(), .2, .01, command));
+  EXPECT_TRUE(command.allFinite());
+  EXPECT_NEAR(command.norm(), 0., 1e-8);
+}
+
 // A constant-speed cubic spline is an exact solution of the bicycle model.
 // The first cost term is x(t + dt), even when commands run faster than dt.
 class TrackingReference : public testing::Test {

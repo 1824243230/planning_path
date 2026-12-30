@@ -139,6 +139,8 @@ private:
 
   vector<ros::Subscriber> pose_subs_;
   ros::Subscriber marker_sub_;
+  ros::Publisher obj_pub_;
+  bool pred_success_ = false;
   ros::Timer predict_timer_;
   vector<shared_ptr<ObjHistory>> obj_histories_;
 

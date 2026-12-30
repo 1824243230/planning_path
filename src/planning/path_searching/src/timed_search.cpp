@@ -27,13 +27,15 @@ StateKey TimedSearch::key(const Motion& s) const {
 }
 
 bool TimedSearch::advance(const Motion& a,double speed,double steering,double dt,Motion& end) const {
-  if(!(dt>0 && std::isfinite(dt) && speed>=0 && speed<=car_.max_vel && a.speed>=0 &&
+  if(!(dt>0 && std::isfinite(a.time) && std::isfinite(a.time+dt) &&
+       speed>=0 && speed<=car_.max_vel && a.speed>=0 &&
        a.speed<=car_.max_vel && std::abs(speed-a.speed)<=dt*car_.max_acc+1e-9 &&
-       std::abs(steering)<=car_.steering && std::abs(steering-a.steering)<=dt*car_.steering_rate+1e-9))
+       std::abs(a.steering)<=car_.steering && std::abs(steering)<=car_.steering &&
+       std::abs(steering-a.steering)<=dt*car_.steering_rate+1e-9))
     return false;
   double distance=(speed+a.speed)*dt*.5;
   double turn=distance*std::tan(steering)/car_.wheel_base;
-  if(std::abs(turn)>=M_PI || !a.p.allFinite() || !std::isfinite(a.yaw))return false;
+  if(!(std::abs(turn)<M_PI) || !a.p.allFinite() || !std::isfinite(a.yaw))return false;
   double scale=std::abs(turn)<1e-9?1.:std::sin(turn*.5)/(turn*.5);
   end={a.p+direction(a.yaw+.5*turn)*(distance*scale),a.yaw+turn,speed,steering,a.time+dt};
   // The intersection of the endpoint tangents bounds the complete arc.

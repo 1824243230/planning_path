@@ -32,9 +32,6 @@ namespace fast_planner {
 int ObjHistory::queue_size_ = 8;//这个相当于是滑窗，这个是什么地方初始化的呀？
 int ObjHistory::skip_num_ = 0;
 ros::Time ObjHistory::global_start_time_;
-// vector<ros::Publisher> pose_pubs_;  // obj pose (from optitrack)
-ros::Publisher obj_pub_;            // visualize marker
-bool pred_success_ = false;
 
 void ObjHistory::init(int id) {
   clear();
@@ -72,6 +69,7 @@ ObjPredictor::~ObjPredictor() {
 }
 
 void ObjPredictor::init() {
+  pred_success_ = false;
   /* get param */
   node_handle_.param("prediction/obj_num", obj_num_, 10);
   node_handle_.param("prediction/lambda", lambda_, 1.0);//和什么加速度调节有关

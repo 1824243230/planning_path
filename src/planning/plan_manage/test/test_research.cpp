@@ -292,6 +292,19 @@ TEST(Research, p2_corridors_share_time_candidates) {
     for(const auto& v:other.candidates)EXPECT_EQ(j.routes.front().branch,v.route.branch);
   }
 }
+
+TEST(Research, p3_applies_the_configured_branch_limit_before_scheduling) {
+  auto j=job();
+  j.routes.push_back({2,{{0,0},{4,.8},{8,0}},2*std::hypot(4.,.8)});
+  j.config.max_routes=1;
+  j.config.max_windows=1;
+  const auto result=plan(j);
+  ASSERT_GE(result.winner,0)<<result.reason;
+  EXPECT_EQ(1,result.attempted+result.unexplored);
+  ASSERT_EQ(1u,result.candidates.size());
+  EXPECT_EQ(1,result.candidates.front().route.branch);
+}
+
 TEST(Research, retain_common_seed_when_only_one_corridor_succeeds) {
   auto j=comparison(2.4);
   j.config.bounds.speed=1.;
@@ -473,6 +486,7 @@ TEST(Research, measured_turn_handover) {
   EXPECT_NEAR(a.p.norm(),0.,1e-8);
   EXPECT_NEAR(a.speed,j.start.speed,1e-6);
   EXPECT_NEAR(a.steering,j.start.steering,1e-5);
+  EXPECT_NEAR(a.yaw,j.start.yaw,1e-8);
 }
 
 TEST(Research, moving_straight_approach_stops_at_the_goal) {
@@ -741,4 +755,22 @@ TEST(Research, cannot_coast_until_next_guard_without_braking_room) {
   ASSERT_TRUE(brakingSweep(car,10.,cfg,field));
   EXPECT_FALSE(brakingSweep(car,10.,cfg,field,.06));
   EXPECT_EQ("unknown",field.reason);
+}
+
+TEST(Research, braking_guard_accounts_for_cruise_after_reaching_speed_limit) {
+  auto scene=road();
+  Config cfg;
+  for(int y=0;y<400;++y)scene.grid.cells[400*y+227]=1; // wall at x=2.7
+  Occupancy field(scene,cfg.bounds);
+  // A 40 ms old measurement and 60 ms guard give 50 ms at maximum
+  // acceleration and 50 ms cruising. The front of the stopping envelope
+  // reaches x=2.70079. A single 100 ms linear ramp ends at x=2.69892.
+  Motion car{{.006,0.},0.,1.925,0.,9.96};
+  ASSERT_TRUE(brakingSweep(car,10.,cfg,field));
+  EXPECT_FALSE(brakingSweep(car,10.,cfg,field,.06));
+  EXPECT_EQ("clearance",field.reason);
+  car.p.x()-=.01;
+  EXPECT_TRUE(brakingSweep(car,10.,cfg,field,.06));
+  car.speed=1.985; // Reaches the speed limit before the current time.
+  EXPECT_TRUE(brakingSweep(car,10.,cfg,field,.06));
 }

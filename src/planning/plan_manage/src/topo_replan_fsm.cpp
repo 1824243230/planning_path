@@ -25,6 +25,7 @@
 
 
 #include <plan_manage/topo_replan_fsm.h>
+#include <plan_manage/waypoint.h>
 
 namespace fast_planner {
 
@@ -65,7 +66,7 @@ void TopoReplanFSM::init(ros::NodeHandle& nh) {
 }
 
 void TopoReplanFSM::waypointCallback(const nav_msgs::PathConstPtr& msg) {
-  if (msg->poses[0].pose.position.z < -0.1) return;
+  if (!tgh::hasValidWaypoint(*msg)) return;
   cout << "Triggered!" << endl;
 
   vector<Eigen::Vector3d> global_wp;

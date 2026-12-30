@@ -161,8 +161,9 @@ class CarMpc {
     double yaw = traj_[3].evaluateDeBoorT(t0)[0];
     phi = yaw;
     double yawdot = traj_[4].evaluateDeBoorT(t0)[0];
-    delta = research_ ? (v > 1e-6 ? std::atan2(ll_ * yawdot, v) : 0.0)
-                      : std::atan2(ll_ * yawdot / v, 1.0);
+    // A stopped bicycle has no steering reference from yaw rate. Dividing
+    // zero yaw rate by zero speed would contaminate the linearized QP.
+    delta = v > 1e-6 ? std::atan2(ll_ * yawdot, v) : 0.0;
     if(t0 >= traj_duration_)
     {
       v = 0;

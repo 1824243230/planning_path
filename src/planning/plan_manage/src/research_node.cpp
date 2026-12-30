@@ -2,6 +2,7 @@
 #include "plan_manage/execution.h"
 #include "plan_manage/odometry_inbox.h"
 #include "plan_manage/trajectory_handover.h"
+#include "plan_manage/waypoint.h"
 #include "plan_env/sdf_map.h"
 #include <json/json.h>
 #include <std_msgs/Int64.h>
@@ -97,9 +98,8 @@ class Research {
     active.reset();pending.reset();
   }
   void waypoint(const nav_msgs::PathConstPtr& msg) {
-    if(msg->poses.empty())return;
+    if(!hasValidWaypoint(*msg))return;
     const auto& p=msg->poses[0].pose.position;
-    if(!std::isfinite(p.x) || !std::isfinite(p.y) || p.z<-.1)return;
     revoke();previous.reset();goal=Vec(p.x,p.y);next_plan=0;planned_version=0;
   }
   bool applyOdometry(const nav_msgs::OdometryConstPtr& msg) {

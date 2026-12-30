@@ -29,6 +29,8 @@
 
   <arg name="FilePath"/>
   <arg name="research_enabled" default="false"/>
+  <arg name="dynamic_environment" default="0"/>
+  <arg name="prediction_obj_num" default="10"/>
   <!-- Explicitly clear a previous simulation's mode in *all* callers, including real launches. -->
   <param name="traj_server/research/enabled" value="$(arg research_enabled)" type="bool"/>
   <!-- main node -->
@@ -110,7 +112,8 @@
     <param name="manager/max_vel" value="$(arg max_vel)" type="double"/>
     <param name="manager/max_acc" value="$(arg max_acc)" type="double"/>
     <param name="manager/max_jerk" value="4" type="double"/>
-    <param name="manager/dynamic_environment" value="0" type="int"/>
+    <param name="manager/dynamic_environment" value="$(arg dynamic_environment)" type="int"/>
+    <param name="prediction/obj_num" value="$(arg prediction_obj_num)" type="int" if="$(arg dynamic_environment)"/>
     <param name="manager/local_segment_length" value="6.0" type="double"/>
     <param name="manager/clearance_threshold" value="0.2" type="double"/>
     <param name="manager/control_points_distance" value="0.3" type="double"/>
